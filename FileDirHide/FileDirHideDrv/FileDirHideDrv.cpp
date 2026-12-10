@@ -169,6 +169,7 @@ FLT_REGISTRATION const g_FltRegister =
 // Read them back with:  reg query HKLM\SOFTWARE\FDHdbg
 //
 static HANDLE g_hDbg = nullptr;
+static bool g_SelfCreated = false;
 
 static void DbgLog(_In_ PCWSTR ValueName, _In_ ULONG_PTR Value)
 {
@@ -213,8 +214,9 @@ NTSTATUS DriverEntry(
 {
 	if (DriverObject == nullptr)
 	{
-		UNICODE_STRING serviceName = RTL_CONSTANT_STRING(L"FileDirHide");
-		return ::IoCreateDriver(&serviceName, (PDRIVER_INITIALIZE)DriverEntryReal);
+		UNICODE_STRING driverName = RTL_CONSTANT_STRING(L"\\Driver\\FileDirHide");
+		g_SelfCreated = true;
+		return ::IoCreateDriver(&driverName, (PDRIVER_INITIALIZE)DriverEntryReal);
 	}
 
 	return DriverEntryReal(DriverObject, RegistryPath);
@@ -228,6 +230,10 @@ static NTSTATUS DriverEntryReal(
 	UNICODE_STRING symLink = RTL_CONSTANT_STRING(SYMLINK_PATH);
 	PDEVICE_OBJECT deviceObject = nullptr;
 	bool bSymLinkCreated = false;
+	UNICODE_STRING ownRegistryPath = RTL_CONSTANT_STRING(L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\FileDirHide");
+
+	if (g_SelfCreated)
+		RegistryPath = &ownRegistryPath;
 
 	KdPrint((DRIVER_PREFIX "Manager object is at 0x%p.\n", &g_Manager));
 	DbgLog(L"s0_drvobj", (ULONG_PTR)DriverObject);
