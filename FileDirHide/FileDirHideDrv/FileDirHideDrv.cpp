@@ -1264,6 +1264,9 @@ FLT_POSTOP_CALLBACK_STATUS OnPostDirectoryControl(
 	if (Flags & FLTFL_POST_OPERATION_DRAINING)
 		return FLT_POSTOP_FINISHED_PROCESSING;
 
+	if (Data->IoStatus.Information == 0)
+		return FLT_POSTOP_FINISHED_PROCESSING;
+
 	auto& params = Data->Iopb->Parameters.DirectoryControl.QueryDirectory;
 	POBJECT_NAME_INFORMATION pDosPath = nullptr;
 	NTSTATUS ntstatus = ::IoQueryFileDosDeviceName(
@@ -1329,11 +1332,18 @@ FLT_POSTOP_CALLBACK_STATUS OnPostDirectoryControl(
 		if (nCount == 0)
 			break;
 
-		do
+		ULONG nRemaining = (ULONG)Data->IoStatus.Information;
+
+		while (nRemaining >= info.FileNameOffset)
 		{
 			auto filename = (PWSTR)((ULONG_PTR)pDataBuffer + info.FileNameOffset);
 			auto nFileNameLength = *(ULONG*)((ULONG_PTR)pDataBuffer + info.FileNameLengthOffset);
 			nNextOffset = *(ULONG*)((ULONG_PTR)pDataBuffer + info.NextEntryOffset);
+
+			if (nNextOffset >= nRemaining)
+				nNextOffset = 0;
+			else
+				nRemaining -= nNextOffset;
 
 			for (ULONG nIndex = 0; nIndex < nCount; nIndex++)
 			{
@@ -1351,22 +1361,28 @@ FLT_POSTOP_CALLBACK_STATUS OnPostDirectoryControl(
 					if (pPreviousEntry == nullptr) // Top entry
 					{
 						params.DirectoryBuffer = (PVOID)((ULONG_PTR)pDataBuffer + nNextOffset);
+						Data->IoStatus.Information -= nNextOffset;
 						::FltSetCallbackDataDirty(Data);
 					}
-					else if (nNextOffset == 0) // Last entry
+					else if (nNextOffset == 0) // Bottom entry
 					{
 						*(ULONG*)((ULONG_PTR)pPreviousEntry + info.NextEntryOffset) = 0;
 					}
-					else // Intermediate entry
+					else
 					{
 						*(ULONG*)((ULONG_PTR)pPreviousEntry + info.NextEntryOffset) += nNextOffset;
 					}
+
+					break;
 				}
 			}
 
+			if (nNextOffset == 0)
+				break;
+
 			pPreviousEntry = pDataBuffer;
 			pDataBuffer = (PVOID)((ULONG_PTR)pDataBuffer + nNextOffset);
-		} while (nNextOffset != 0);
+		}
 	} while (false);
 
 	ExFreePool(pDosPath);
