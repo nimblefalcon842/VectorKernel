@@ -234,6 +234,8 @@ static NTSTATUS DriverEntryReal(
 
 	if (g_SelfCreated)
 		RegistryPath = &ownRegistryPath;
+	if (g_SelfCreated && DriverObject->DriverExtension)
+		RtlInitUnicodeString(&DriverObject->DriverExtension->ServiceKeyName, L"FileDirHide");
 
 	KdPrint((DRIVER_PREFIX "Manager object is at 0x%p.\n", &g_Manager));
 	DbgLog(L"s0_drvobj", (ULONG_PTR)DriverObject);
