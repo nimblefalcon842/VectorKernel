@@ -1331,13 +1331,17 @@ FLT_POSTOP_CALLBACK_STATUS OnPostDirectoryControl(
 
 		if (nCount == 0)
 			break;
-
+		
+		PVOID pLastKept = nullptr;
+		ULONG nSkip = 0;
 		ULONG nRemaining = (ULONG)Data->IoStatus.Information;
 
 		while (nRemaining >= info.FileNameOffset)
 		{
 			auto filename = (PWSTR)((ULONG_PTR)pDataBuffer + info.FileNameOffset);
 			auto nFileNameLength = *(ULONG*)((ULONG_PTR)pDataBuffer + info.FileNameLengthOffset);
+			BOOLEAN bMatched = false;
+
 			nNextOffset = *(ULONG*)((ULONG_PTR)pDataBuffer + info.NextEntryOffset);
 
 			if (nNextOffset >= nRemaining)
@@ -1358,31 +1362,48 @@ FLT_POSTOP_CALLBACK_STATUS OnPostDirectoryControl(
 
 				if (::_wcsnicmp(pNameToHide, filename, nFileNameLength / sizeof(WCHAR)) == 0)
 				{
-					if (pPreviousEntry == nullptr) // Top entry
-					{
-						params.DirectoryBuffer = (PVOID)((ULONG_PTR)pDataBuffer + nNextOffset);
-						Data->IoStatus.Information -= nNextOffset;
-						::FltSetCallbackDataDirty(Data);
-					}
-					else if (nNextOffset == 0) // Bottom entry
-					{
-						*(ULONG*)((ULONG_PTR)pPreviousEntry + info.NextEntryOffset) = 0;
-					}
-					else
-					{
-						*(ULONG*)((ULONG_PTR)pPreviousEntry + info.NextEntryOffset) += nNextOffset;
-					}
-
+					bMatched = true;
 					break;
 				}
+			}
+
+			if (bMatched)
+			{
+				if (pLastKept == nullptr) // Still at the top of the buffer
+				{
+					params.DirectoryBuffer = (PVOID)((ULONG_PTR)pDataBuffer + nNextOffset);
+					Data->IoStatus.Information -= nNextOffset;
+					::FltSetCallbackDataDirty(Data);
+				}
+				else if (nNextOffset == 0) // Last entry in the buffer
+				{
+					*(ULONG*)((ULONG_PTR)pLastKept + info.NextEntryOffset) = 0;
+				}
+				else
+				{
+					nSkip += nNextOffset;
+				}
+			}
+			else
+			{
+				if (pLastKept != nullptr && nSkip != 0)
+				{
+					*(ULONG*)((ULONG_PTR)pLastKept + info.NextEntryOffset) += nSkip;
+					nSkip = 0;
+				}
+
+				pLastKept = pDataBuffer;
 			}
 
 			if (nNextOffset == 0)
 				break;
 
-			pPreviousEntry = pDataBuffer;
 			pDataBuffer = (PVOID)((ULONG_PTR)pDataBuffer + nNextOffset);
 		}
+
+		if (pLastKept == nullptr)
+			Data->IoStatus.Information = 0;
+		
 	} while (false);
 
 	ExFreePool(pDosPath);
