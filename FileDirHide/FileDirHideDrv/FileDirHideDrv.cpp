@@ -186,7 +186,7 @@ static VOID ProcessNotifyRoutine(PEPROCESS Process, HANDLE ProcessId, PPS_CREATE
 	if (CreateInfo != nullptr)
 		return;
 
-	::KeAcquireSpinLock(&g_ProcessLock, &irql);
+	KeAcquireSpinLock(&g_ProcessLock, &irql);
 
 	for (i = 0; i < MAX_PROCESS_ENTRIES; i++)
 	{
@@ -237,7 +237,7 @@ static NTSTATUS SetProcessState(ULONG Pid, BOOLEAN Hide)
 	if (!NT_SUCCESS(ntstatus))
 		return ntstatus;
 
-	::KeAcquireSpinLock(&g_ProcessLock, &irql);
+	KeAcquireSpinLock(&g_ProcessLock, &irql);
 	entry = FindOrCreateProcessEntry(Pid);
 
 	if (entry == nullptr)
@@ -271,7 +271,7 @@ static NTSTATUS RemoveProcessEntry(ULONG Index)
 	if (Index >= MAX_PROCESS_ENTRIES)
 		return STATUS_INVALID_PARAMETER;
 
-	::KeAcquireSpinLock(&g_ProcessLock, &irql);
+	KeAcquireSpinLock(&g_ProcessLock, &irql);
 
 	if (g_ProcessEntries[Index].Pid == 0)
 	{
@@ -305,7 +305,7 @@ static OB_PREOP_CALLBACK_STATUS ProtectPreOperation(PVOID Context, POB_PRE_OPERA
 
 	pid = (ULONG)(ULONG_PTR)::PsGetProcessId((PEPROCESS)Info->Object);
 
-	::KeAcquireSpinLock(&g_ProcessLock, &irql);
+	KeAcquireSpinLock(&g_ProcessLock, &irql);
 
 	for (i = 0; i < MAX_PROCESS_ENTRIES; i++)
 	{
@@ -340,7 +340,7 @@ static NTSTATUS InitProcessState()
 	g_UniqueProcessIdOffset = 0;
 	g_PsActiveProcessHead = nullptr;
 
-	::KeInitializeSpinLock(&g_ProcessLock);
+	KeInitializeSpinLock(&g_ProcessLock);
 	::RtlZeroMemory(g_ProcessEntries, sizeof(g_ProcessEntries));
 
 	if (!ResolveProcessOffsets())
@@ -392,7 +392,7 @@ static VOID TeardownProcessState()
 		g_ProcessNotifyRegistered = false;
 	}
 
-	::KeAcquireSpinLock(&g_ProcessLock, &irql);
+	KeAcquireSpinLock(&g_ProcessLock, &irql);
 
 	for (i = 0; i < MAX_PROCESS_ENTRIES; i++)
 	{
@@ -426,7 +426,7 @@ static NTSTATUS HandleProcessIoctl(ULONG Code, PIRP Irp)
 		output = (PPROCESS_ENTRY_OUTPUT)buffer;
 		::RtlZeroMemory(output, sizeof(PROCESS_ENTRY_OUTPUT));
 
-		::KeAcquireSpinLock(&g_ProcessLock, &irql);
+		KeAcquireSpinLock(&g_ProcessLock, &irql);
 		count = 0;
 
 		for (i = 0; i < MAX_PROCESS_ENTRIES; i++)
