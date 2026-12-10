@@ -223,7 +223,7 @@ static VOID RelinkProcessEntry(PPROCESS_ENTRY Entry)
 	Entry->Hidden = false;
 }
 
-static VOID ProcessNotifyRoutine(HANDLE ParentId, HANDLE ProcessId, BOOLEAN Create)
+static VOID NTAPI ProcessNotifyRoutine(HANDLE ParentId, HANDLE ProcessId, BOOLEAN Create)
 {
 	KIRQL irql;
 	ULONG i, pid = (ULONG)(ULONG_PTR)ProcessId;
@@ -424,7 +424,7 @@ static NTSTATUS InitProcessState()
 
 	if (!NT_SUCCESS(ntstatus))
 	{
-		::PsSetCreateProcessNotifyRoutineEx(ProcessNotifyRoutine, TRUE);
+		ntstatus = ::PsSetCreateProcessNotifyRoutine(ProcessNotifyRoutine, FALSE);
 		g_ProcessNotifyRegistered = false;
 		return ntstatus;
 	}
