@@ -72,17 +72,6 @@ jobs:
           & cmd /c "cl /nologo /O2 /EHsc /DUNICODE /D_UNICODE /Fe:dist\prc.exe ProcTool\prc.cpp"
           if ($LASTEXITCODE -ne 0) { throw "client build failed" }
 
-      - name: Build file client
-        shell: pwsh
-        run: |
-          $c = Get-ChildItem -Recurse -Filter *.cpp |
-               Where-Object { $_.FullName -match 'FileDirHide' -and $_.FullName -notmatch 'Drv\.cpp$' } |
-               Select-Object -First 1
-          if (-not $c) { Get-ChildItem -Recurse -Filter *.cpp | ForEach-Object { $_.FullName }; throw "no client source" }
-          Write-Host "client source: $($c.FullName)"
-          & cmd /c "cl /nologo /O2 /EHsc /DUNICODE /D_UNICODE /Fe:dist\fdhe.exe `"$($c.FullName)`""
-          if ($LASTEXITCODE -ne 0) { throw "file client build failed" }
-
       - name: Collect
         shell: pwsh
         run: |
