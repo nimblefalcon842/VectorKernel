@@ -309,31 +309,37 @@ static OB_PREOP_CALLBACK_STATUS ProtectPreOperation(PVOID Context, POB_PRE_OPERA
 
 	UNREFERENCED_PARAMETER(Context);
 
-	if (Info->KernelHandle || Info->ObjectType != *PsProcessType)
-		return OB_PREOP_SUCCESS;
-
-	pid = (ULONG)(ULONG_PTR)::PsGetProcessId((PEPROCESS)Info->Object);
-
-	KeAcquireSpinLock(&g_ProcessLock, &irql);
-
-	for (i = 0; i < MAX_PROCESS_ENTRIES; i++)
+	__try
 	{
-		if (g_ProcessEntries[i].Pid == pid && g_ProcessEntries[i].Protected)
+		if (Info->KernelHandle || Info->ObjectType != *PsProcessType)
+			return OB_PREOP_SUCCESS;
+
+		pid = (ULONG)(ULONG_PTR)::PsGetProcessId((PEPROCESS)Info->Object);
+
+		KeAcquireSpinLock(&g_ProcessLock, &irql);
+
+		for (i = 0; i < MAX_PROCESS_ENTRIES; i++)
 		{
-			protect = true;
-			break;
+			if (g_ProcessEntries[i].Pid == pid && g_ProcessEntries[i].Protected)
+			{
+				protect = true;
+				break;
+			}
 		}
+
+		KeReleaseSpinLock(&g_ProcessLock, irql);
+
+		if (!protect)
+			return OB_PREOP_SUCCESS;
+
+		if (Info->Operation == OB_OPERATION_HANDLE_CREATE)
+			Info->Parameters->CreateHandleInformation.DesiredAccess &= ~PROCESS_TERMINATE;
+		else
+			Info->Parameters->DuplicateHandleInformation.DesiredAccess &= ~PROCESS_TERMINATE;
 	}
-
-	::KeReleaseSpinLock(&g_ProcessLock, irql);
-
-	if (!protect)
-		return OB_PREOP_SUCCESS;
-
-	if (Info->Operation == OB_OPERATION_HANDLE_CREATE)
-		Info->Parameters->CreateHandleInformation.DesiredAccess &= ~PROCESS_TERMINATE;
-	else
-		Info->Parameters->DuplicateHandleInformation.DesiredAccess &= ~PROCESS_TERMINATE;
+	__except (EXCEPTION_EXECUTE_HANDLER)
+	{
+	}
 
 	return OB_PREOP_SUCCESS;
 }
@@ -597,6 +603,7 @@ static void DbgLog(_In_ PCWSTR ValueName, _In_ ULONG_PTR Value)
 
 	::RtlInitUnicodeString(&valueName, ValueName);
 	::ZwSetValueKey(g_hDbg, &valueName, 0, REG_DWORD, &data, sizeof(data));
+	::ZwFlushKey(g_hDbg);
 }
 
 static NTSTATUS DriverEntryReal(
