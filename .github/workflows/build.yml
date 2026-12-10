@@ -14,59 +14,64 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
       - name: Fetch WDK NuGet
         shell: pwsh
         run: |
           $root = "$env:RUNNER_TEMP\wdk"
           New-Item -ItemType Directory -Force $root | Out-Null
-          $vers = @("10.0.26100.2454","10.0.26100.1")
-          foreach ($p in @("Microsoft.Windows.SDK.cpp.x64","Microsoft.Windows.WDK.x64")) {
-            $ok = $false
-            foreach ($v in $vers) {
-              try {
-                Invoke-WebRequest "https://www.nuget.org/api/v2/package/$p/$v" -OutFile "$root\$p.zip" -ErrorAction Stop
-                Expand-Archive "$root\$p.zip" -DestinationPath "$root\$p" -Force
-                Write-Host "fetched $p $v"
-                $ok = $true
-                break
-              } catch { Write-Host "miss $p $v" }
-            }
-            if (-not $ok) { throw "could not fetch $p" }
+          $ok = $false
+          foreach ($v in @("10.0.26100.2454","10.0.26100.1")) {
+            try {
+              Invoke-WebRequest "https://www.nuget.org/api/v2/package/Microsoft.Windows.WDK.x64/$v" -OutFile "$root\wdk.zip" -ErrorAction Stop
+              Expand-Archive "$root\wdk.zip" -DestinationPath "$root\pkg" -Force
+              Write-Host "fetched $v"
+              $ok = $true
+              break
+            } catch { Write-Host "miss $v : $_" }
           }
-          "WDKROOT=$root" | Out-File $env:GITHUB_ENV -Append
-          Get-ChildItem -Recurse -File $root | ForEach-Object { $_.FullName }
+          if (-not $ok) { throw "could not fetch WDK package" }
+          "WDKROOT=$root\pkg" | Out-File $env:GITHUB_ENV -Append
+          Get-ChildItem -Recurse -File "$root\pkg" | ForEach-Object { $_.FullName }
 
-      - name: Generate build imports
+      - name: Locate headers and libs
         shell: pwsh
         run: |
           $root = $env:WDKROOT
-          $props   = @(Get-ChildItem -Recurse -Filter *.props   -Path $root | Where-Object FullName -match '\\build\\native\\')
-          $targets = @(Get-ChildItem -Recurse -Filter *.targets -Path $root | Where-Object FullName -match '\\build\\native\\')
-          if (-not $props -or -not $targets) { throw "no build\native props/targets in package" }
+          $flt  = Get-ChildItem -Recurse -Filter fltkernel.h -Path $root | Select-Object -First 1
+          $lib  = Get-ChildItem -Recurse -Filter fltMgr.lib    -Path $root | Select-Object -First 1
+          if (-not $flt) { Get-ChildItem -Recurse -Filter *.props -Path $root | ForEach-Object { $_.FullName }; throw "fltkernel.h not in package" }
+          if (-not $lib) { throw "fltMgr.lib not in package" }
 
-          $p = $props   | Sort-Object { if ($_.FullName -match 'WDK') { 1 } else { 0 } }
-          $t = $targets | Sort-Object { if ($_.FullName -match 'WDK') { 0 } else { 1 } }
+          $km  = $flt.Directory.FullName
+          $ver = Split-Path $km -Parent
+          $incs = @($km, "$ver\shared", "$ver\ucrt", "$km\crt") | Where-Object { Test-Path $_ }
+          Write-Host "includes:"; $incs | ForEach-Object { Write-Host "  $_" }
+          Write-Host "libs: $($lib.Directory.FullName)"
 
-          $a = "<Project>`n";  foreach ($f in $p) { $a += "  <Import Project=`"$($f.FullName)`" />`n" }; $a += "</Project>`n"
-          $b = "<Project>`n";  foreach ($f in $t) { $b += "  <Import Project=`"$($f.FullName)`" />`n" }; $b += "</Project>`n"
-          Set-Content Directory.Build.props   $a
-          Set-Content Directory.Build.targets $b
-          Get-Content Directory.Build.props, Directory.Build.targets
+          "INCS=$($incs -join ';')" | Out-File $env:GITHUB_ENV -Append
+          "LIBDIR=$($lib.Directory.FullName)" | Out-File $env:GITHUB_ENV -Append
 
-      - name: Build
+      - name: Compile
         shell: pwsh
         run: |
-          $proj = Get-ChildItem -Recurse -Filter FileDirHideDrv.vcxproj | Select-Object -First 1
-          if (-not $proj) { throw "vcxproj not found" }
-          & msbuild $proj.FullName /nologo /m /p:Configuration=Release /p:Platform=x64 /p:WindowsTargetPlatformVersion=10.0.26100.0
+          New-Item -ItemType Directory -Force obj, dist | Out-Null
+          $inc = ($env:INCS -split ';' | ForEach-Object { "/I`"$_`"" }) -join ' '
+          $cmd = "cl /nologo /c /kernel /GS- /GR- /O1 /D_AMD64_ /DAMD64 /D_WIN64 /DNT /D_KERNEL_MODE $inc /Fo:obj\ FileDirHide\FileDirHideDrv.cpp"
+          Write-Host $cmd
+          Invoke-Expression $cmd
+          if ($LASTEXITCODE -ne 0) { throw "compile failed" }
 
-      - name: Collect
+      - name: Link
         shell: pwsh
         run: |
-          $sys = Get-ChildItem -Recurse -Filter *.sys | Where-Object FullName -notmatch '\\wdk\\' | Select-Object -First 1
-          if (-not $sys) { throw "no .sys produced" }
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item $sys.FullName dist\fdh.sys
+          $cmd = "link /nologo /DRIVER /SUBSYSTEM:NATIVE /ENTRY:DriverEntry /MACHINE:X64 /INCREMENTAL:NO /OUT:dist\fdh.sys /LIBPATH:`"$env:LIBDIR`" obj\*.obj ntoskrnl.lib fltMgr.lib"
+          Write-Host $cmd
+          Invoke-Expression $cmd
+          if ($LASTEXITCODE -ne 0) { throw "link failed" }
           Get-Item dist\fdh.sys | Select-Object Name, Length
 
       - uses: softprops/action-gh-release@v2
