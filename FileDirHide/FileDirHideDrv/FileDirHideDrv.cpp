@@ -112,6 +112,8 @@ static LIST_ENTRY* g_PsActiveProcessHead = nullptr;
 static PVOID g_ObRegistration = nullptr;
 static BOOLEAN g_ProcessNotifyRegistered = false;
 
+static void DbgLog(_In_ PCWSTR ValueName, _In_ ULONG_PTR Value);
+
 static BOOLEAN ResolveProcessOffsets()
 {
 	PEPROCESS self = ::PsGetCurrentProcess();
@@ -119,6 +121,8 @@ static BOOLEAN ResolveProcessOffsets()
 	ULONG64* q = (ULONG64*)self;
 	ULONG i, guard;
 	LIST_ENTRY* links;
+
+	DbgLog(L"p1_scan", 0);
 
 	for (i = 0; i < 0x800 / sizeof(ULONG64); i++)
 	{
@@ -132,11 +136,15 @@ static BOOLEAN ResolveProcessOffsets()
 	g_UniqueProcessIdOffset = i * sizeof(ULONG64);
 	g_ActiveProcessLinksOffset = g_UniqueProcessIdOffset - sizeof(ULONG64);
 
+	DbgLog(L"o_pid", g_UniqueProcessIdOffset);
+	DbgLog(L"o_links", g_ActiveProcessLinksOffset);
+
 	links = (LIST_ENTRY*)((PUCHAR)self + g_ActiveProcessLinksOffset);
 
 	if (links->Flink->Blink != links)
 		return false;
 
+	DbgLog(L"p2_walk", 0);
 	guard = 0;
 
 	while (links->Blink != links && guard++ < 0x1000)
@@ -146,6 +154,7 @@ static BOOLEAN ResolveProcessOffsets()
 		if ((ULONG_PTR)::PsGetProcessId(previous) == 4)
 		{
 			g_PsActiveProcessHead = links->Blink;
+			DbgLog(L"p3_head", 1);
 			return true;
 		}
 
@@ -340,6 +349,8 @@ static NTSTATUS InitProcessState()
 	g_UniqueProcessIdOffset = 0;
 	g_PsActiveProcessHead = nullptr;
 
+	DbgLog(L"p0_enter", 0);
+
 	KeInitializeSpinLock(&g_ProcessLock);
 	::RtlZeroMemory(g_ProcessEntries, sizeof(g_ProcessEntries));
 
@@ -351,6 +362,7 @@ static NTSTATUS InitProcessState()
 	if (!NT_SUCCESS(ntstatus))
 		return ntstatus;
 
+	DbgLog(L"p4_notify", ntstatus);
 	g_ProcessNotifyRegistered = true;
 
 	::RtlZeroMemory(operations, sizeof(operations));
@@ -364,6 +376,7 @@ static NTSTATUS InitProcessState()
 	registration.OperationRegistration = operations;
 
 	ntstatus = ::ObRegisterCallbacks(&registration, &g_ObRegistration);
+	DbgLog(L"p5_ob", ntstatus);
 
 	if (!NT_SUCCESS(ntstatus))
 	{
@@ -564,15 +577,26 @@ static bool g_SelfCreated = false;
 
 static void DbgLog(_In_ PCWSTR ValueName, _In_ ULONG_PTR Value)
 {
+	UNICODE_STRING valueName;
+	UNICODE_STRING keyName = RTL_CONSTANT_STRING(L"\\Registry\\Machine\\SOFTWARE\\FDHdbg");
+	OBJECT_ATTRIBUTES keyAttributes;
 	ULONG data = (ULONG)Value;
 
-	::RtlWriteRegistryValue(
-		RTL_REGISTRY_ABSOLUTE,
-		L"\\Registry\\Machine\\SOFTWARE\\FDHdbg",
-		ValueName,
-		REG_DWORD,
-		&data,
-		sizeof(data));
+	if (g_hDbg == nullptr)
+	{
+		InitializeObjectAttributes(
+			&keyAttributes,
+			&keyName,
+			OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+			nullptr,
+			nullptr);
+
+		if (!NT_SUCCESS(::ZwCreateKey(&g_hDbg, KEY_ALL_ACCESS, &keyAttributes, 0, nullptr, 0, nullptr)))
+			return;
+	}
+
+	::RtlInitUnicodeString(&valueName, ValueName);
+	::ZwSetValueKey(g_hDbg, &valueName, 0, REG_DWORD, &data, sizeof(data));
 }
 
 static NTSTATUS DriverEntryReal(
