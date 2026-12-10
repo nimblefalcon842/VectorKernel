@@ -773,7 +773,14 @@ static NTSTATUS DriverEntryReal(
 		DriverObject->MajorFunction[IRP_MJ_CLOSE] = OnCreateClose;
 		DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = OnDeviceControl;
 		g_Manager.DriverObject = DriverObject;
-        ntstatus = InitProcessState();
+        __try
+		{
+			ntstatus = InitProcessState();
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER)
+		{
+			ntstatus = GetExceptionCode();
+		}
 		DbgLog(L"s6_proc", ntstatus);
 
 		if (!NT_SUCCESS(ntstatus))
