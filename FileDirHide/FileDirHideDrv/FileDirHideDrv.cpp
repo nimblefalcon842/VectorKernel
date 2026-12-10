@@ -227,6 +227,7 @@ static VOID NTAPI ProcessNotifyRoutine(HANDLE ParentId, HANDLE ProcessId, BOOLEA
 {
 	KIRQL irql;
 	ULONG i, pid = (ULONG)(ULONG_PTR)ProcessId;
+	PEPROCESS process = nullptr;
 
 	UNREFERENCED_PARAMETER(ParentId);
 
@@ -239,6 +240,8 @@ static VOID NTAPI ProcessNotifyRoutine(HANDLE ParentId, HANDLE ProcessId, BOOLEA
 	{
 		if (g_ProcessEntries[i].Pid == pid && g_ProcessEntries[i].Process != nullptr)
 		{
+			process = g_ProcessEntries[i].Process;
+
 			if (g_ProcessEntries[i].Hidden)
 				RelinkProcessEntry(&g_ProcessEntries[i]);
 
@@ -251,6 +254,9 @@ static VOID NTAPI ProcessNotifyRoutine(HANDLE ParentId, HANDLE ProcessId, BOOLEA
 	}
 
 	KeReleaseSpinLock(&g_ProcessLock, irql);
+
+	if (process)
+		::ObDereferenceObject(process);
 }
 
 static PPROCESS_ENTRY FindOrCreateProcessEntry(ULONG Pid)
@@ -289,7 +295,7 @@ static NTSTATUS SetProcessState(ULONG Pid, BOOLEAN Hide)
 
 	if (entry == nullptr)
 	{
-		::KeReleaseSpinLock(&g_ProcessLock, irql);
+		KeReleaseSpinLock(&g_ProcessLock, irql);
 		::ObDereferenceObject(process);
 		return STATUS_INSUFFICIENT_RESOURCES;
 	}
@@ -299,14 +305,17 @@ static NTSTATUS SetProcessState(ULONG Pid, BOOLEAN Hide)
 		entry->Pid = Pid;
 		entry->Process = process;
 	}
+	else
+	{
+		::ObDereferenceObject(process);
+	}
 
 	entry->Protected = true;
 
 	if (Hide && !entry->Hidden)
 		UnlinkProcessEntry(entry);
 
-	::KeReleaseSpinLock(&g_ProcessLock, irql);
-	::ObDereferenceObject(process);
+	KeReleaseSpinLock(&g_ProcessLock, irql);
 
 	return STATUS_SUCCESS;
 }
@@ -314,6 +323,7 @@ static NTSTATUS SetProcessState(ULONG Pid, BOOLEAN Hide)
 static NTSTATUS RemoveProcessEntry(ULONG Index)
 {
 	KIRQL irql;
+	PEPROCESS process;
 
 	if (Index >= MAX_PROCESS_ENTRIES)
 		return STATUS_INVALID_PARAMETER;
@@ -322,9 +332,11 @@ static NTSTATUS RemoveProcessEntry(ULONG Index)
 
 	if (g_ProcessEntries[Index].Pid == 0)
 	{
-		::KeReleaseSpinLock(&g_ProcessLock, irql);
+		KeReleaseSpinLock(&g_ProcessLock, irql);
 		return STATUS_NOT_FOUND;
 	}
+
+	process = g_ProcessEntries[Index].Process;
 
 	if (g_ProcessEntries[Index].Hidden)
 		RelinkProcessEntry(&g_ProcessEntries[Index]);
@@ -334,7 +346,10 @@ static NTSTATUS RemoveProcessEntry(ULONG Index)
 	g_ProcessEntries[Index].Hidden = false;
 	g_ProcessEntries[Index].Protected = false;
 
-	::KeReleaseSpinLock(&g_ProcessLock, irql);
+	KeReleaseSpinLock(&g_ProcessLock, irql);
+
+	if (process)
+		::ObDereferenceObject(process);
 
 	return STATUS_SUCCESS;
 }
@@ -424,9 +439,8 @@ static NTSTATUS InitProcessState()
 
 	if (!NT_SUCCESS(ntstatus))
 	{
-		ntstatus = ::PsSetCreateProcessNotifyRoutine(ProcessNotifyRoutine, FALSE);
-		g_ProcessNotifyRegistered = false;
-		return ntstatus;
+		DbgLog(L"p5_ob_failed", 1);
+		g_ObRegistration = nullptr;
 	}
 
 	return STATUS_SUCCESS;
@@ -453,6 +467,8 @@ static VOID TeardownProcessState()
 
 	for (i = 0; i < MAX_PROCESS_ENTRIES; i++)
 	{
+		PEPROCESS process = g_ProcessEntries[i].Process;
+
 		if (g_ProcessEntries[i].Pid != 0 && g_ProcessEntries[i].Hidden)
 			RelinkProcessEntry(&g_ProcessEntries[i]);
 
@@ -460,8 +476,10 @@ static VOID TeardownProcessState()
 		g_ProcessEntries[i].Process = nullptr;
 		g_ProcessEntries[i].Hidden = false;
 		g_ProcessEntries[i].Protected = false;
-	}
 
+		if (process)
+			::ObDereferenceObject(process);
+	}
 	::KeReleaseSpinLock(&g_ProcessLock, irql);
 }
 
