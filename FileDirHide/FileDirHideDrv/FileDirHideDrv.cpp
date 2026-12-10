@@ -223,21 +223,21 @@ static VOID RelinkProcessEntry(PPROCESS_ENTRY Entry)
 	Entry->Hidden = false;
 }
 
-static VOID ProcessNotifyRoutine(PEPROCESS Process, HANDLE ProcessId, PPS_CREATE_NOTIFY_INFO CreateInfo)
+static VOID ProcessNotifyRoutine(HANDLE ParentId, HANDLE ProcessId, BOOLEAN Create)
 {
 	KIRQL irql;
-	ULONG i;
+	ULONG i, pid = (ULONG)(ULONG_PTR)ProcessId;
 
-	UNREFERENCED_PARAMETER(ProcessId);
+	UNREFERENCED_PARAMETER(ParentId);
 
-	if (CreateInfo != nullptr)
+	if (Create)
 		return;
 
 	KeAcquireSpinLock(&g_ProcessLock, &irql);
 
 	for (i = 0; i < MAX_PROCESS_ENTRIES; i++)
 	{
-		if (g_ProcessEntries[i].Pid != 0 && g_ProcessEntries[i].Process == Process)
+		if (g_ProcessEntries[i].Pid == pid && g_ProcessEntries[i].Process != nullptr)
 		{
 			if (g_ProcessEntries[i].Hidden)
 				RelinkProcessEntry(&g_ProcessEntries[i]);
@@ -250,7 +250,7 @@ static VOID ProcessNotifyRoutine(PEPROCESS Process, HANDLE ProcessId, PPS_CREATE
 		}
 	}
 
-	::KeReleaseSpinLock(&g_ProcessLock, irql);
+	KeReleaseSpinLock(&g_ProcessLock, irql);
 }
 
 static PPROCESS_ENTRY FindOrCreateProcessEntry(ULONG Pid)
@@ -401,7 +401,7 @@ static NTSTATUS InitProcessState()
 	if (!ResolveProcessOffsets())
 		return STATUS_UNSUCCESSFUL;
 
-	ntstatus = ::PsSetCreateProcessNotifyRoutineEx(ProcessNotifyRoutine, FALSE);
+	ntstatus = ::PsSetCreateProcessNotifyRoutine(ProcessNotifyRoutine, FALSE);
 
 	if (!NT_SUCCESS(ntstatus))
 		return ntstatus;
@@ -445,7 +445,7 @@ static VOID TeardownProcessState()
 
 	if (g_ProcessNotifyRegistered)
 	{
-		::PsSetCreateProcessNotifyRoutineEx(ProcessNotifyRoutine, TRUE);
+		::PsSetCreateProcessNotifyRoutine(ProcessNotifyRoutine, TRUE);
 		g_ProcessNotifyRegistered = false;
 	}
 
