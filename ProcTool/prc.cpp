@@ -51,7 +51,7 @@ int wmain(int argc, wchar_t** argv)
 
 	if (argc < 2)
 	{
-		wprintf(L"Usage: prc.exe [-hp pid | -pp pid | -rp index | -lp | -n name]\n");
+		wprintf(L"Usage: prc.exe [-hp pid | -pp pid | -rp index | -lp | -n name | -k pid]\n");
 		return 1;
 	}
 
@@ -70,6 +70,28 @@ int wmain(int argc, wchar_t** argv)
 		}
 
 		code = IOCTL_HIDE_PROCESS;
+	}
+	else if (_wcsicmp(argv[1], L"-k") == 0 && argc > 2)
+	{
+		DWORD pid = wcstoul(argv[2], nullptr, 10);
+		HANDLE target = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+
+		if (target == nullptr)
+		{
+			wprintf(L"[!] OpenProcess failed (%lu)\n", GetLastError());
+			return 5;
+		}
+
+		if (!TerminateProcess(target, 0))
+		{
+			wprintf(L"[!] TerminateProcess failed (%lu)\n", GetLastError());
+			CloseHandle(target);
+			return 6;
+		}
+
+		CloseHandle(target);
+		wprintf(L"[+] Terminated %lu\n", pid);
+		return 0;
 	}
 	else
 	{
