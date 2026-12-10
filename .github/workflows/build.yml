@@ -72,6 +72,14 @@ jobs:
           & cmd /c "cl /nologo /O2 /EHsc /DUNICODE /D_UNICODE /Fe:dist\prc.exe ProcTool\prc.cpp"
           if ($LASTEXITCODE -ne 0) { throw "client build failed" }
 
+      - name: Build file client
+        shell: pwsh
+        run: |
+          $c = Get-ChildItem -Recurse -Filter *Client*.cpp | Select-Object -First 1
+          if (-not $c) { throw "client source not found" }
+          & cmd /c "cl /nologo /O2 /EHsc /DUNICODE /D_UNICODE /Fe:dist\fdhe.exe `"$($c.FullName)`""
+          if ($LASTEXITCODE -ne 0) { throw "file client build failed" }
+
       - name: Collect
         shell: pwsh
         run: |
