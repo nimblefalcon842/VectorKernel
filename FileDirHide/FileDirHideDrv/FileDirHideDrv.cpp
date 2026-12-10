@@ -142,11 +142,17 @@ static BOOLEAN ValidateLinksOffset(ULONG Offset)
 	return true;
 }
 
+typedef struct _CID_ENTRY
+{
+	PVOID Object;
+	ULONG_PTR Value;
+} CID_ENTRY, * PCID_ENTRY;
+
 extern "C" PVOID NTAPI RtlPcToFileHeader(PVOID PcValue, PVOID* BaseOfImage);
-extern "C" PHANDLE_TABLE_ENTRY NTAPI ExMapHandleToPointer(PHANDLE_TABLE HandleTable, HANDLE Handle);
-extern "C" VOID NTAPI ExUnlockHandleTableEntry(PHANDLE_TABLE HandleTable, PHANDLE_TABLE_ENTRY HandleTableEntry);
-extern "C" BOOLEAN NTAPI ExDestroyHandle(PHANDLE_TABLE HandleTable, PHANDLE_TABLE_ENTRY HandleTableEntry, PVOID Object);
-extern "C" EXHANDLE NTAPI ExCreateHandle(PHANDLE_TABLE HandleTable, PHANDLE_TABLE_ENTRY HandleTableEntry);
+extern "C" PCID_ENTRY NTAPI ExMapHandleToPointer(PVOID HandleTable, HANDLE Handle);
+extern "C" VOID NTAPI ExUnlockHandleTableEntry(PVOID HandleTable, PCID_ENTRY HandleTableEntry);
+extern "C" BOOLEAN NTAPI ExDestroyHandle(PVOID HandleTable, PCID_ENTRY HandleTableEntry, PVOID Object);
+extern "C" ULONG_PTR NTAPI ExCreateHandle(PVOID HandleTable, PCID_ENTRY HandleTableEntry);
 
 static PVOID g_PspCidTable = nullptr;
 
@@ -155,7 +161,8 @@ static PVOID FindPspCidTable()
 	UNICODE_STRING routineName = RTL_CONSTANT_STRING(L"PsGetProcessId");
 	PVOID routine = ::MmGetSystemRoutineAddress(&routineName);
 	PVOID base = nullptr;
-	PIMAGE_NT_HEADERS ntHeaders;
+	PUCHAR imageBase;
+	ULONG imageSize = 0x1000000;
 	PEPROCESS systemProcess = nullptr;
 	ULONG_PTR* slot;
 	ULONG_PTR end;
@@ -167,21 +174,30 @@ static PVOID FindPspCidTable()
 	if (::RtlPcToFileHeader(routine, &base) == nullptr || base == nullptr)
 		return nullptr;
 
-	ntHeaders = ::RtlImageNtHeader(base);
+	imageBase = (PUCHAR)base;
 
-	if (ntHeaders == nullptr)
-		return nullptr;
+	__try
+	{
+		ULONG eLfanew = *(ULONG*)(imageBase + 0x3C);
+		ULONG size = *(ULONG*)(imageBase + eLfanew + 0x50);
+
+		if (size > 0x100000 && size < 0x4000000)
+			imageSize = size;
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER)
+	{
+	}
 
 	if (!NT_SUCCESS(::PsLookupProcessByProcessId((HANDLE)4, &systemProcess)))
 		return nullptr;
 
-	slot = (ULONG_PTR*)base;
-	end = (ULONG_PTR)base + ntHeaders->OptionalHeader.SizeOfImage;
+	slot = (ULONG_PTR*)imageBase;
+	end = (ULONG_PTR)imageBase + imageSize;
 
 	for (; (ULONG_PTR)slot < end; slot++)
 	{
 		PVOID candidate;
-		PHANDLE_TABLE_ENTRY entry;
+		PCID_ENTRY entry;
 
 		__try
 		{
@@ -208,7 +224,7 @@ static PVOID FindPspCidTable()
 			continue;
 		}
 
-		entry = ::ExMapHandleToPointer((PHANDLE_TABLE)candidate, (HANDLE)4);
+		entry = ::ExMapHandleToPointer(candidate, (HANDLE)4);
 
 		if (entry == nullptr)
 			continue;
@@ -216,7 +232,7 @@ static PVOID FindPspCidTable()
 		if ((PVOID)((ULONG_PTR)entry->Object & ~(ULONG_PTR)0x7) == systemProcess)
 			table = candidate;
 
-		::ExUnlockHandleTableEntry((PHANDLE_TABLE)candidate, entry);
+		::ExUnlockHandleTableEntry(candidate, entry);
 
 		if (table != nullptr)
 			break;
@@ -229,35 +245,35 @@ static PVOID FindPspCidTable()
 
 static BOOLEAN RemoveCidEntry(ULONG Pid)
 {
-	PHANDLE_TABLE_ENTRY entry;
+	PCID_ENTRY entry;
 	BOOLEAN removed;
 
 	if (g_PspCidTable == nullptr)
 		return false;
 
-	entry = ::ExMapHandleToPointer((PHANDLE_TABLE)g_PspCidTable, (HANDLE)(ULONG_PTR)Pid);
+	entry = ::ExMapHandleToPointer(g_PspCidTable, (HANDLE)(ULONG_PTR)Pid);
 
 	if (entry == nullptr)
 		return false;
 
-	removed = ::ExDestroyHandle((PHANDLE_TABLE)g_PspCidTable, entry, nullptr);
-	::ExUnlockHandleTableEntry((PHANDLE_TABLE)g_PspCidTable, entry);
+	removed = ::ExDestroyHandle(g_PspCidTable, entry, nullptr);
+	::ExUnlockHandleTableEntry(g_PspCidTable, entry);
 
 	return removed;
 }
 
 static VOID RestoreCidEntry(PEPROCESS Process)
 {
-	HANDLE_TABLE_ENTRY entry;
+	CID_ENTRY entry;
 
 	if (g_PspCidTable == nullptr || Process == nullptr)
 		return;
 
 	::RtlZeroMemory(&entry, sizeof(entry));
 	entry.Object = Process;
-	entry.GrantedAccess = 0x1FFFFF;
+	entry.Value = 0x1FFFFF;
 
-	::ExCreateHandle((PHANDLE_TABLE)g_PspCidTable, &entry);
+	::ExCreateHandle(g_PspCidTable, &entry);
 }
 
 static BOOLEAN ResolveProcessOffsets()
