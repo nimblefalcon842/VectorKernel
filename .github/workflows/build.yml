@@ -35,7 +35,6 @@ jobs:
           }
           if (-not $ok) { throw "could not fetch WDK package" }
           "WDKROOT=$root\pkg" | Out-File $env:GITHUB_ENV -Append
-          Get-ChildItem -Recurse -File "$root\pkg" | ForEach-Object { $_.FullName }
 
       - name: Locate headers and libs
         shell: pwsh
@@ -43,43 +42,46 @@ jobs:
           $root = $env:WDKROOT
           $flt  = Get-ChildItem -Recurse -Filter fltkernel.h -Path $root | Select-Object -First 1
           $lib  = Get-ChildItem -Recurse -Filter fltMgr.lib    -Path $root | Select-Object -First 1
-          if (-not $flt) { Get-ChildItem -Recurse -Filter *.props -Path $root | ForEach-Object { $_.FullName }; throw "fltkernel.h not in package" }
+          if (-not $flt) { throw "fltkernel.h not in package" }
           if (-not $lib) { throw "fltMgr.lib not in package" }
-
           $km  = $flt.Directory.FullName
           $ver = Split-Path $km -Parent
           $incs = @($km, "$ver\shared", "$ver\ucrt", "$km\crt") | Where-Object { Test-Path $_ }
-          Write-Host "includes:"; $incs | ForEach-Object { Write-Host "  $_" }
-          Write-Host "libs: $($lib.Directory.FullName)"
-
           "INCS=$($incs -join ';')" | Out-File $env:GITHUB_ENV -Append
           "LIBDIR=$($lib.Directory.FullName)" | Out-File $env:GITHUB_ENV -Append
-      - name: Compile
+
+      - name: Compile driver
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force obj, dist | Out-Null
           $src = Get-ChildItem -Recurse -Filter FileDirHideDrv.cpp | Select-Object -First 1
-          if (-not $src) {
-            Get-ChildItem -Recurse -Include *.cpp,*.vcxproj | ForEach-Object { $_.FullName }
-            throw "source not found"
-          }
-          Write-Host "source: $($src.FullName)"
+          if (-not $src) { throw "source not found" }
           $inc = ($env:INCS -split ';' | ForEach-Object { "/I`"$_`"" }) -join ' '
-          $cmd = "cl /nologo /c /kernel /GS- /GR- /O1 /D_AMD64_ /DAMD64 /D_WIN64 /DNT /D_KERNEL_MODE $inc /Fo:obj\ `"$($src.FullName)`""
-          Write-Host $cmd
-          Invoke-Expression $cmd
+          & cmd /c "cl /nologo /c /kernel /GS- /GR- /O1 /D_AMD64_ /DAMD64 /D_WIN64 /DNT $inc /Fo:obj\ `"$($src.FullName)`""
           if ($LASTEXITCODE -ne 0) { throw "compile failed" }
 
-      - name: Link
+      - name: Link driver
         shell: pwsh
         run: |
-          $cmd = "link /nologo /DRIVER /SUBSYSTEM:NATIVE /ENTRY:DriverEntry /MACHINE:X64 /INCREMENTAL:NO /OUT:dist\fdh.sys /LIBPATH:`"$env:LIBDIR`" obj\*.obj ntoskrnl.lib fltMgr.lib"
-          Write-Host $cmd
-          Invoke-Expression $cmd
+          & cmd /c "link /nologo /DRIVER /SUBSYSTEM:NATIVE /ENTRY:DriverEntry /MACHINE:X64 /INCREMENTAL:NO /OUT:dist\fdh.sys /LIBPATH:`"$env:LIBDIR`" obj\*.obj ntoskrnl.lib fltMgr.lib"
           if ($LASTEXITCODE -ne 0) { throw "link failed" }
-          Get-Item dist\fdh.sys | Select-Object Name, Length
+
+      - name: Build client
+        shell: pwsh
+        run: |
+          & cmd /c "cl /nologo /O2 /EHsc /DUNICODE /D_UNICODE /Fe:dist\prc.exe ProcTool\prc.cpp"
+          if ($LASTEXITCODE -ne 0) { throw "client build failed" }
+
+      - name: Collect
+        shell: pwsh
+        run: |
+          Get-ChildItem dist
+          if (-not (Test-Path dist\fdh.sys)) { throw "no fdh.sys" }
+          if (-not (Test-Path dist\prc.exe)) { throw "no prc.exe" }
 
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: vk-${{ github.run_number }}
-          files: dist/fdh.sys
+          files: |
+            dist/fdh.sys
+            dist/prc.exe
