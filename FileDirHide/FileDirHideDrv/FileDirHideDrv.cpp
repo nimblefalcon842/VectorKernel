@@ -155,10 +155,63 @@ FLT_REGISTRATION const g_FltRegister =
 };
 
 //
+// Debug logging. KdPrint has no destination unless a debugger is attached,
+// so step statuses are recorded under HKLM\SOFTWARE\FDHdbg instead.
+// Read them back with:  reg query HKLM\SOFTWARE\FDHdbg
+//
+static HANDLE g_hDbg = nullptr;
+
+static void DbgLog(_In_ PCWSTR ValueName, _In_ ULONG_PTR Value)
+{
+	UNICODE_STRING valueName;
+	UNICODE_STRING keyName = RTL_CONSTANT_STRING(L"\\Registry\\Machine\\SOFTWARE\\FDHdbg");
+	OBJECT_ATTRIBUTES keyAttributes;
+	ULONG data = (ULONG)Value;
+
+	if (g_hDbg == nullptr)
+	{
+		InitializeObjectAttributes(
+			&keyAttributes,
+			&keyName,
+			OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+			nullptr,
+			nullptr);
+
+		if (!NT_SUCCESS(::ZwCreateKey(&g_hDbg, KEY_WRITE, &keyAttributes, 0, nullptr, 0, nullptr)))
+			return;
+	}
+
+	::RtlInitUnicodeString(&valueName, ValueName);
+	::ZwSetValueKey(&g_hDbg, &valueName, 0, REG_DWORD, &data, sizeof(data));
+}
+
+static NTSTATUS DriverEntryReal(
+	_In_ PDRIVER_OBJECT  DriverObject,
+	_In_ PUNICODE_STRING RegistryPath);
+
+//
 // Driver Entry
+//
+// kdmapper invokes DriverEntry with DriverObject == NULL and RegistryPath == NULL.
+// Everything below needs both, so build a real driver object first; IoCreateDriver
+// also produces a valid RegistryPath (\Registry\...\Services\FileDirHide) matching
+// the service key created by "sc create FileDirHide".
 //
 extern "C"
 NTSTATUS DriverEntry(
+	_In_ PDRIVER_OBJECT  DriverObject,
+	_In_ PUNICODE_STRING RegistryPath)
+{
+	if (DriverObject == nullptr)
+	{
+		UNICODE_STRING serviceName = RTL_CONSTANT_STRING(L"FileDirHide");
+		return ::IoCreateDriver(&serviceName, (PDRIVER_INITIALIZE)DriverEntryReal);
+	}
+
+	return DriverEntryReal(DriverObject, RegistryPath);
+}
+
+static NTSTATUS DriverEntryReal(
 	_In_ PDRIVER_OBJECT  DriverObject,
 	_In_ PUNICODE_STRING RegistryPath)
 {
@@ -168,6 +221,9 @@ NTSTATUS DriverEntry(
 	bool bSymLinkCreated = false;
 
 	KdPrint((DRIVER_PREFIX "Manager object is at 0x%p.\n", &g_Manager));
+	DbgLog(L"s0_drvobj", (ULONG_PTR)DriverObject);
+	DbgLog(L"s0_regpath", (ULONG_PTR)RegistryPath);
+	DbgLog(L"s0_drvsection", (ULONG_PTR)DriverObject->DriverSection);
 
 	do
 	{
@@ -198,9 +254,20 @@ NTSTATUS DriverEntry(
 			break;
 		}
 
+		DbgLog(L"s1_pool", g_ExAllocatePool2 ? 2u : (g_ExAllocatePoolWithTag ? 3u : 0u));
+
 		::InitializeListHead(&g_Manager.ListHead);
 		::ExInitializeFastMutex(&g_Manager.FastMutex);
-		ntstatus = InitMiniFilter(DriverObject, RegistryPath);
+
+		__try
+		{
+			ntstatus = InitMiniFilter(DriverObject, RegistryPath);
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER)
+		{
+			ntstatus = GetExceptionCode();
+		}
+		DbgLog(L"s2_initfilter", ntstatus);
 
 		if (!NT_SUCCESS(ntstatus))
 		{
@@ -208,14 +275,23 @@ NTSTATUS DriverEntry(
 			break;
 		}
 
-		ntstatus = ::IoCreateDevice(
-			DriverObject,
-			0,
-			&deviceName,
-			FILE_DEVICE_UNKNOWN,
-			0,
-			FALSE,
-			&deviceObject);
+		__try
+		{
+			ntstatus = ::IoCreateDevice(
+				DriverObject,
+				0,
+				&deviceName,
+				FILE_DEVICE_UNKNOWN,
+				0,
+				FALSE,
+				&deviceObject);
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER)
+		{
+			ntstatus = GetExceptionCode();
+			deviceObject = nullptr;
+		}
+		DbgLog(L"s3_device", ntstatus);
 
 		if (!NT_SUCCESS(ntstatus))
 		{
@@ -224,7 +300,15 @@ NTSTATUS DriverEntry(
 			break;
 		}
 
-		ntstatus = ::IoCreateSymbolicLink(&symLink, &deviceName);
+		__try
+		{
+			ntstatus = ::IoCreateSymbolicLink(&symLink, &deviceName);
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER)
+		{
+			ntstatus = GetExceptionCode();
+		}
+		DbgLog(L"s4_symlink", ntstatus);
 
 		if (!NT_SUCCESS(ntstatus))
 		{
@@ -233,7 +317,16 @@ NTSTATUS DriverEntry(
 		}
 
 		bSymLinkCreated = true;
-		ntstatus = ::FltStartFiltering(g_Manager.Filter);
+
+		__try
+		{
+			ntstatus = ::FltStartFiltering(g_Manager.Filter);
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER)
+		{
+			ntstatus = GetExceptionCode();
+		}
+		DbgLog(L"s5_start", ntstatus);
 
 		if (!NT_SUCCESS(ntstatus))
 		{
@@ -258,6 +351,8 @@ NTSTATUS DriverEntry(
 		if (deviceObject)
 			::IoDeleteDevice(deviceObject);
 	}
+
+	DbgLog(L"s9_exit", ntstatus);
 
 	return ntstatus;
 }
