@@ -1,5 +1,14 @@
 #include <fltkernel.h>
 
+#ifndef MAXUINT16
+#define MAXUINT16 ((UINT16)0xffff)
+#endif
+
+extern "C"
+NTSTATUS NTAPI IoCreateDriver(
+	_In_opt_ PUNICODE_STRING DriverName,
+	_In_ PDRIVER_INITIALIZE InitializationFunction);
+
 #define DRIVER_PREFIX "FileDirHideDrv: "
 #define DEVICE_PATH L"\\Device\\FileDirHide"
 #define SYMLINK_PATH L"\\??\\FileDirHide"
