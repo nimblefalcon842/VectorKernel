@@ -148,13 +148,46 @@ typedef struct _CID_ENTRY
 	ULONG_PTR Value;
 } CID_ENTRY, * PCID_ENTRY;
 
+typedef PCID_ENTRY(NTAPI* PEX_MAP_HANDLE)(PVOID, HANDLE);
+typedef VOID(NTAPI* PEX_UNLOCK_ENTRY)(PVOID, PCID_ENTRY);
+typedef BOOLEAN(NTAPI* PEX_DESTROY_HANDLE)(PVOID, PCID_ENTRY, PVOID);
+typedef ULONG_PTR(NTAPI* PEX_CREATE_HANDLE)(PVOID, PCID_ENTRY);
+
 extern "C" PVOID NTAPI RtlPcToFileHeader(PVOID PcValue, PVOID* BaseOfImage);
-extern "C" PCID_ENTRY NTAPI ExMapHandleToPointer(PVOID HandleTable, HANDLE Handle);
-extern "C" VOID NTAPI ExUnlockHandleTableEntry(PVOID HandleTable, PCID_ENTRY HandleTableEntry);
-extern "C" BOOLEAN NTAPI ExDestroyHandle(PVOID HandleTable, PCID_ENTRY HandleTableEntry, PVOID Object);
-extern "C" ULONG_PTR NTAPI ExCreateHandle(PVOID HandleTable, PCID_ENTRY HandleTableEntry);
 
 static PVOID g_PspCidTable = nullptr;
+static PEX_MAP_HANDLE g_ExMapHandleToPointer = nullptr;
+static PEX_UNLOCK_ENTRY g_ExUnlockHandleTableEntry = nullptr;
+static PEX_DESTROY_HANDLE g_ExDestroyHandle = nullptr;
+static PEX_CREATE_HANDLE g_ExCreateHandle = nullptr;
+
+static ULONG ResolveCidRoutines()
+{
+	UNICODE_STRING name;
+	ULONG mask = 0;
+
+	::RtlInitUnicodeString(&name, L"ExMapHandleToPointer");
+	g_ExMapHandleToPointer = (PEX_MAP_HANDLE)::MmGetSystemRoutineAddress(&name);
+	if (g_ExMapHandleToPointer != nullptr)
+		mask |= 1;
+
+	::RtlInitUnicodeString(&name, L"ExUnlockHandleTableEntry");
+	g_ExUnlockHandleTableEntry = (PEX_UNLOCK_ENTRY)::MmGetSystemRoutineAddress(&name);
+	if (g_ExUnlockHandleTableEntry != nullptr)
+		mask |= 2;
+
+	::RtlInitUnicodeString(&name, L"ExDestroyHandle");
+	g_ExDestroyHandle = (PEX_DESTROY_HANDLE)::MmGetSystemRoutineAddress(&name);
+	if (g_ExDestroyHandle != nullptr)
+		mask |= 4;
+
+	::RtlInitUnicodeString(&name, L"ExCreateHandle");
+	g_ExCreateHandle = (PEX_CREATE_HANDLE)::MmGetSystemRoutineAddress(&name);
+	if (g_ExCreateHandle != nullptr)
+		mask |= 8;
+
+	return mask;
+}
 
 static PVOID FindPspCidTable()
 {
@@ -168,7 +201,7 @@ static PVOID FindPspCidTable()
 	ULONG_PTR end;
 	PVOID table = nullptr;
 
-	if (routine == nullptr)
+	if (routine == nullptr || g_ExMapHandleToPointer == nullptr || g_ExUnlockHandleTableEntry == nullptr)
 		return nullptr;
 
 	if (::RtlPcToFileHeader(routine, &base) == nullptr || base == nullptr)
@@ -224,7 +257,7 @@ static PVOID FindPspCidTable()
 			continue;
 		}
 
-		entry = ::ExMapHandleToPointer(candidate, (HANDLE)4);
+		entry = g_ExMapHandleToPointer(candidate, (HANDLE)4);
 
 		if (entry == nullptr)
 			continue;
@@ -232,7 +265,7 @@ static PVOID FindPspCidTable()
 		if ((PVOID)((ULONG_PTR)entry->Object & ~(ULONG_PTR)0x7) == systemProcess)
 			table = candidate;
 
-		::ExUnlockHandleTableEntry(candidate, entry);
+		g_ExUnlockHandleTableEntry(candidate, entry);
 
 		if (table != nullptr)
 			break;
@@ -248,16 +281,18 @@ static BOOLEAN RemoveCidEntry(ULONG Pid)
 	PCID_ENTRY entry;
 	BOOLEAN removed;
 
-	if (g_PspCidTable == nullptr)
+	if (g_PspCidTable == nullptr || g_ExMapHandleToPointer == nullptr)
 		return false;
 
-	entry = ::ExMapHandleToPointer(g_PspCidTable, (HANDLE)(ULONG_PTR)Pid);
+	entry = g_ExMapHandleToPointer(g_PspCidTable, (HANDLE)(ULONG_PTR)Pid);
 
 	if (entry == nullptr)
 		return false;
 
-	removed = ::ExDestroyHandle(g_PspCidTable, entry, nullptr);
-	::ExUnlockHandleTableEntry(g_PspCidTable, entry);
+	removed = (g_ExDestroyHandle != nullptr) ? g_ExDestroyHandle(g_PspCidTable, entry, nullptr) : FALSE;
+
+	if (g_ExUnlockHandleTableEntry != nullptr)
+		g_ExUnlockHandleTableEntry(g_PspCidTable, entry);
 
 	return removed;
 }
@@ -266,14 +301,14 @@ static VOID RestoreCidEntry(PEPROCESS Process)
 {
 	CID_ENTRY entry;
 
-	if (g_PspCidTable == nullptr || Process == nullptr)
+	if (g_PspCidTable == nullptr || Process == nullptr || g_ExCreateHandle == nullptr)
 		return;
 
 	::RtlZeroMemory(&entry, sizeof(entry));
 	entry.Object = Process;
 	entry.Value = 0x1FFFFF;
 
-	::ExCreateHandle(g_PspCidTable, &entry);
+	g_ExCreateHandle(g_PspCidTable, &entry);
 }
 
 static BOOLEAN ResolveProcessOffsets()
@@ -558,6 +593,7 @@ static NTSTATUS InitProcessState()
 	OB_OPERATION_REGISTRATION operations[1];
 	OB_CALLBACK_REGISTRATION registration;
 	UNICODE_STRING altitude = RTL_CONSTANT_STRING(L"321000");
+	ULONG cidMask;
 
 	g_ActiveProcessLinksOffset = 0;
 	g_UniqueProcessIdOffset = 0;
@@ -566,8 +602,13 @@ static NTSTATUS InitProcessState()
 
 	DbgLog(L"p0_enter", 0);
 
-	g_PspCidTable = FindPspCidTable();
-	    DbgLog(L"p6_cid", (ULONG_PTR)g_PspCidTable);
+	cidMask = ResolveCidRoutines();
+	DbgLog(L"p6_fn", cidMask);
+
+	if (cidMask == 0xF)
+		g_PspCidTable = FindPspCidTable();
+
+	DbgLog(L"p6_cid", (ULONG_PTR)g_PspCidTable);
 
 	KeInitializeSpinLock(&g_ProcessLock);
 	::RtlZeroMemory(g_ProcessEntries, sizeof(g_ProcessEntries));
