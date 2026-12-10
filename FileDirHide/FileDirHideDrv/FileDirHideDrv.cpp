@@ -114,6 +114,34 @@ static BOOLEAN g_ProcessNotifyRegistered = false;
 
 static void DbgLog(_In_ PCWSTR ValueName, _In_ ULONG_PTR Value);
 
+static BOOLEAN ValidateLinksOffset(ULONG Offset)
+{
+	LIST_ENTRY* links = (LIST_ENTRY*)((PUCHAR)::PsGetCurrentProcess() + Offset);
+	LIST_ENTRY* forward;
+	LIST_ENTRY* backward;
+
+	__try
+	{
+		forward = links->Flink;
+		backward = links->Blink;
+
+		if (forward == nullptr || backward == nullptr)
+			return false;
+
+		if (forward->Blink != links)
+			return false;
+
+		if (backward->Flink != links)
+			return false;
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER)
+	{
+		return false;
+	}
+
+	return true;
+}
+
 static BOOLEAN ResolveProcessOffsets()
 {
 	PEPROCESS self = ::PsGetCurrentProcess();
@@ -134,15 +162,25 @@ static BOOLEAN ResolveProcessOffsets()
 		return false;
 
 	g_UniqueProcessIdOffset = i * sizeof(ULONG64);
-	g_ActiveProcessLinksOffset = g_UniqueProcessIdOffset - sizeof(ULONG64);
 
 	DbgLog(L"o_pid", g_UniqueProcessIdOffset);
+
+	if (ValidateLinksOffset(g_UniqueProcessIdOffset + sizeof(ULONG64)))
+	{
+		g_ActiveProcessLinksOffset = g_UniqueProcessIdOffset + sizeof(ULONG64);
+	}
+	else if (ValidateLinksOffset(g_UniqueProcessIdOffset - sizeof(ULONG64)))
+	{
+		g_ActiveProcessLinksOffset = g_UniqueProcessIdOffset - sizeof(ULONG64);
+	}
+	else
+	{
+		return false;
+	}
+
 	DbgLog(L"o_links", g_ActiveProcessLinksOffset);
 
 	links = (LIST_ENTRY*)((PUCHAR)self + g_ActiveProcessLinksOffset);
-
-	if (links->Flink->Blink != links)
-		return false;
 
 	DbgLog(L"p2_walk", 0);
 	guard = 0;
