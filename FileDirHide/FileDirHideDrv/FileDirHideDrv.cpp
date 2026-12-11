@@ -1143,13 +1143,7 @@ static NTSTATUS RegistryNotifyInner(ULONG_PTR Type, PVOID Argument2)
 			if (!g_RegEntries[i].Used)
 				continue;
 
-			if (g_RegEntries[i].ObjectId != objectId)
-				continue;
-
-			if (g_RegEntries[i].Name.Length != valueName->Length)
-				continue;
-
-			if (::RtlEqualUnicodeString(&g_RegEntries[i].Name, valueName, TRUE))
+			if (g_RegEntries[i].ObjectId == objectId)
 			{
 				ntstatus = STATUS_OBJECT_NAME_NOT_FOUND;
 				break;
