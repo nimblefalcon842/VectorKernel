@@ -92,6 +92,7 @@ typedef struct _REMOVE_FILEDIR_ENTRY_INPUT
 #define IOCTL_HIDE_REGISTRY         CTL_CODE(0x8000, 0x0E20, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_REMOVE_REGISTRY_ENTRY CTL_CODE(0x8000, 0x0E21, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_LIST_REGISTRY_ENTRIES CTL_CODE(0x8000, 0x0E22, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_DUMP_REGISTRY_STATS CTL_CODE(0x8000, 0x0E23, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 #ifndef PROCESS_TERMINATE
 #define PROCESS_TERMINATE 0x0001
@@ -163,6 +164,10 @@ typedef NTSTATUS(NTAPI* PCM_GET_KEY_ID_EX)(PLARGE_INTEGER, PVOID, PULONG_PTR, PC
 
 static PCM_GET_KEY_ID_EX g_CmGetKeyId = nullptr;
 static volatile LONG g_CbDepth = 0;
+static volatile ULONG g_EnumHits = 0;
+static volatile ULONG g_EnumMatch = 0;
+static volatile ULONG g_EnumBump = 0;
+static volatile ULONG g_LastIndex = 0;
 
 static void DbgLog(_In_ PCWSTR ValueName, _In_ ULONG_PTR Value);
 
@@ -1052,10 +1057,11 @@ static NTSTATUS RegistryNotifyInner(ULONG_PTR Type, PVOID Argument2)
 
 	if (enumerateInfo != nullptr)
 	{
-		DbgLog(L"c0_idx", index);
-		DbgLog(L"c1_oid", objectId);
-		DbgLog(L"c2_pid", g_RegEntries[0].ParentId);
-		
+		g_EnumHits++;
+
+		if (g_RegEntries[0].Used && g_RegEntries[0].ParentId == objectId)
+			g_EnumMatch++;
+
 		for (guard = 0; guard < MAX_REG_ENTRIES; guard++)
 		{
 			ULONG bump = 0;
@@ -1079,7 +1085,10 @@ static NTSTATUS RegistryNotifyInner(ULONG_PTR Type, PVOID Argument2)
 
 			index += bump;
 		}
-		DbgLog(L"c3_new", index);
+		if (index != enumerateInfo->Index)
+			g_EnumBump++;
+
+		g_LastIndex = index;
 
 		enumerateInfo->Index = index;
 	}
@@ -1493,6 +1502,21 @@ static NTSTATUS HandleRegistryIoctl(ULONG Code, PIRP Irp)
 		Irp->IoStatus.Information = sizeof(REGISTRY_LIST_OUTPUT);
 		return STATUS_SUCCESS;
 	}
+	if (Code == IOCTL_DUMP_REGISTRY_STATS)
+	{
+		PULONG stats;
+
+		if (buffer == nullptr || outLength < (4 * sizeof(ULONG)))
+			return STATUS_BUFFER_TOO_SMALL;
+
+		stats = (PULONG)buffer;
+		stats[0] = g_EnumHits;
+		stats[1] = g_EnumMatch;
+		stats[2] = g_EnumBump;
+		stats[3] = g_LastIndex;
+		Irp->IoStatus.Information = 4 * sizeof(ULONG);
+		return STATUS_SUCCESS;
+	}
 
 	if (buffer == nullptr || inLength < sizeof(ULONG))
 		return STATUS_INVALID_PARAMETER;
@@ -1531,6 +1555,10 @@ static NTSTATUS InitRegistryState()
 	::RtlZeroMemory(g_RegEntries, sizeof(g_RegEntries));
 	::RtlZeroMemory(&g_CmCookie, sizeof(g_CmCookie));
 	g_RegCount = 0;
+	g_EnumHits = 0;
+	g_EnumMatch = 0;
+	g_EnumBump = 0;
+	g_LastIndex = 0;
 
 	g_CmGetKeyId = (PCM_GET_KEY_ID_EX)::MmGetSystemRoutineAddress(&routineName);
 	DbgLog(L"p8_id", (ULONG_PTR)g_CmGetKeyId);
@@ -1934,6 +1962,7 @@ NTSTATUS OnDeviceControl(
 			info = Irp->IoStatus.Information;
 		break;
 	case IOCTL_HIDE_REGISTRY:
+	case IOCTL_DUMP_REGISTRY_STATS:
 	case IOCTL_REMOVE_REGISTRY_ENTRY:
 	case IOCTL_LIST_REGISTRY_ENTRIES:
 		ntstatus = HandleRegistryIoctl(dic.IoControlCode, Irp);
