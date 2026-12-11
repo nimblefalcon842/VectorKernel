@@ -136,6 +136,9 @@ typedef struct _REG_ENTRY
 	PVOID ParentObject;
 	UNICODE_STRING Name;
 	UNICODE_STRING Path;
+	ULONG TailCount;
+	USHORT TailLen[32];
+	WCHAR Tail[32][64];
 	WCHAR NameBytes[256];
 	WCHAR PathBytes[FDH_REG_PATH_MAX];
 } REG_ENTRY, * PREG_ENTRY;
@@ -1020,11 +1023,13 @@ static NTSTATUS RegistryNotifyInner(ULONG_PTR Type, PVOID Argument2)
 {
 	NTSTATUS ntstatus = STATUS_SUCCESS;
 	KIRQL irql;
-	ULONG i, guard, index = 0;
+	ULONG i, index = 0, lastHidden = MAX_REG_ENTRIES, k, required;
 	ULONG_PTR objectId = 0;
 	PVOID object = nullptr;
 	PUNICODE_STRING valueName = nullptr;
 	PREG_ENUMERATE_KEY_INFORMATION enumerateInfo = nullptr;
+	PREG_POST_OPERATION_INFORMATION postInfo = nullptr;
+	PKEY_BASIC_INFORMATION basic;
 
 	if (g_CmGetKeyId == nullptr)
 		return STATUS_SUCCESS;
@@ -1033,7 +1038,16 @@ static NTSTATUS RegistryNotifyInner(ULONG_PTR Type, PVOID Argument2)
 	{
 		enumerateInfo = (PREG_ENUMERATE_KEY_INFORMATION)Argument2;
 		object = enumerateInfo->Object;
-		index = enumerateInfo->Index;
+	}
+	else if (Type == RegNtPostEnumerateKey)
+	{
+		postInfo = (PREG_POST_OPERATION_INFORMATION)Argument2;
+
+		if (!NT_SUCCESS(postInfo->Status) || postInfo->PreInformation == nullptr)
+			return STATUS_SUCCESS;
+
+		enumerateInfo = (PREG_ENUMERATE_KEY_INFORMATION)postInfo->PreInformation;
+		object = postInfo->Object;
 	}
 	else if (Type == RegNtPreQueryKey)
 	{
@@ -1068,42 +1082,59 @@ static NTSTATUS RegistryNotifyInner(ULONG_PTR Type, PVOID Argument2)
 
 	KeAcquireSpinLock(&g_RegLock, &irql);
 
-	if (enumerateInfo != nullptr)
+	if (postInfo != nullptr)
 	{
+		index = enumerateInfo->Index;
 		g_EnumHits++;
 
-		if (g_RegEntries[0].Used && g_RegEntries[0].ParentId == objectId)
-			g_EnumMatch++;
-
-		for (guard = 0; guard < MAX_REG_ENTRIES; guard++)
+		for (i = 0; i < MAX_REG_ENTRIES; i++)
 		{
-			ULONG bump = 0;
+			if (!g_RegEntries[i].Used)
+				continue;
 
-			for (i = 0; i < MAX_REG_ENTRIES; i++)
-			{
-				if (!g_RegEntries[i].Used)
-					continue;
+			if (g_RegEntries[i].ParentId != objectId)
+				continue;
 
-				if (g_RegEntries[i].ParentId != objectId)
-					continue;
+			if (g_RegEntries[i].Index > index)
+				continue;
 
-				if (g_RegEntries[i].Index > index)
-					continue;
-
-				bump++;
-			}
-
-			if (bump == 0)
-				break;
-
-			index += bump;
+			lastHidden = i;
 		}
-		if (index != enumerateInfo->Index)
-			g_EnumBump++;
+
+		if (lastHidden != MAX_REG_ENTRIES)
+		{
+			g_EnumMatch++;
+			k = index - g_RegEntries[lastHidden].Index;
+
+			if (k >= g_RegEntries[lastHidden].TailCount)
+			{
+				postInfo->ReturnValue = STATUS_NO_MORE_ENTRIES;
+			}
+			else
+			{
+				required = FIELD_OFFSET(KEY_BASIC_INFORMATION, Name) + g_RegEntries[lastHidden].TailLen[k];
+				basic = (PKEY_BASIC_INFORMATION)enumerateInfo->KeyInformation;
+
+				if (basic != nullptr && enumerateInfo->Length >= required)
+				{
+					basic->NameLength = g_RegEntries[lastHidden].TailLen[k];
+					::memcpy(basic->Name, g_RegEntries[lastHidden].Tail[k], g_RegEntries[lastHidden].TailLen[k]);
+
+					if (enumerateInfo->ResultLength != nullptr)
+						*enumerateInfo->ResultLength = required;
+
+					postInfo->ReturnValue = STATUS_SUCCESS;
+					g_EnumBump++;
+				}
+			}
+		}
 
 		g_LastIndex = index;
-
-		enumerateInfo->Index = index;
+	}
+	else if (enumerateInfo != nullptr)
+	{
+		g_EnumHits++;
+		g_LastIndex = enumerateInfo->Index;
 	}
 	else if (valueName != nullptr && valueName->Length != 0)
 	{
@@ -1161,7 +1192,8 @@ static NTSTATUS RegistryNotify(PVOID Context, PVOID Argument1, PVOID Argument2)
 	if (g_RegCount == 0)
 		return STATUS_SUCCESS;
 
-	if (type != RegNtPreEnumerateKey && type != RegNtPreQueryKey && type != RegNtPreQueryValueKey)
+	if (type != RegNtPreEnumerateKey && type != RegNtPostEnumerateKey &&
+		type != RegNtPreQueryKey && type != RegNtPreQueryValueKey)
 		return STATUS_SUCCESS;
 
 	if (g_CbDepth != 0)
@@ -1197,6 +1229,9 @@ static NTSTATUS RegisterRegistryEntry(PWCHAR Path, ULONG PathBytesLength, PULONG
 	ULONG used = 0, index = 0, slot = MAX_REG_ENTRIES, i, n, capacity = 1024, nameChars;
 	KIRQL irql;
 	BOOLEAN found = false;
+	WCHAR tail[32][64];
+	USHORT tailLen[32];
+	ULONG tailCount = 0;
 
 	if (RegisteredIndex == nullptr || PathBytesLength == 0)
 		return STATUS_INVALID_PARAMETER;
@@ -1370,6 +1405,48 @@ static NTSTATUS RegisterRegistryEntry(PWCHAR Path, ULONG PathBytesLength, PULONG
 
 	DbgLog(L"r7_n", n);
 
+	if (found)
+	{
+		for (n = index + 1; n < 0x8000 && tailCount < 32; n++)
+		{
+			ULONG resultLength = 0;
+
+			ntstatus = ::ZwEnumerateKey(hParent, n, KeyBasicInformation, basic, capacity, &resultLength);
+
+			if (ntstatus == STATUS_BUFFER_OVERFLOW || ntstatus == STATUS_BUFFER_TOO_SMALL)
+			{
+				if (resultLength <= capacity)
+					break;
+
+				ExFreePoolWithTag(basic, DRIVER_TAG);
+				capacity = resultLength;
+				basic = (PKEY_BASIC_INFORMATION)AllocateNonPagedPool(capacity);
+
+				if (basic == nullptr)
+				{
+					::ObDereferenceObject(keyObject);
+					::ObDereferenceObject(parentObject);
+					::ZwClose(hKey);
+					::ZwClose(hParent);
+					return STATUS_INSUFFICIENT_RESOURCES;
+				}
+
+				n--;
+				continue;
+			}
+
+			if (!NT_SUCCESS(ntstatus))
+				break;
+
+			if (basic->NameLength == 0 || basic->NameLength > (64 * sizeof(WCHAR)))
+				continue;
+
+			::memcpy(tail[tailCount], basic->Name, basic->NameLength);
+			tailLen[tailCount] = (USHORT)basic->NameLength;
+			tailCount++;
+		}
+	}
+
 	ExFreePoolWithTag(basic, DRIVER_TAG);
 	::ZwClose(hKey);
 	::ZwClose(hParent);
@@ -1434,6 +1511,14 @@ static NTSTATUS RegisterRegistryEntry(PWCHAR Path, ULONG PathBytesLength, PULONG
 	g_RegEntries[slot].Path.Buffer = g_RegEntries[slot].PathBytes;
 	g_RegEntries[slot].Path.Length = fullPath.Length;
 	g_RegEntries[slot].Path.MaximumLength = fullPath.Length;
+
+	g_RegEntries[slot].TailCount = tailCount;
+
+	for (i = 0; i < tailCount; i++)
+	{
+		::memcpy(g_RegEntries[slot].Tail[i], tail[i], tailLen[i]);
+		g_RegEntries[slot].TailLen[i] = tailLen[i];
+	}
 
 	g_RegCount++;
 
