@@ -215,7 +215,7 @@ int wmain(int argc, wchar_t** argv)
 
 		if (regMode == 4)
 		{
-			ULONG stats[4]{};
+			ULONG stats[8]{};
 
 			if (!DeviceIoControl(device, IOCTL_DUMP_REGISTRY_STATS, nullptr, 0, stats, sizeof(stats), &returned, nullptr))
 			{
@@ -224,7 +224,8 @@ int wmain(int argc, wchar_t** argv)
 				return 4;
 			}
 
-			wprintf(L"enum=%lu match=%lu bump=%lu last=%lu\n", stats[0], stats[1], stats[2], stats[3]);
+			wprintf(L"enum=%lu irql=%lu idfail=%lu objnull=%lu match=%lu bump=%lu last=%lu cnt=%lu\n",
+				stats[0], stats[1], stats[2], stats[3], stats[4], stats[5], stats[6], stats[7]);
 			CloseHandle(device);
 			return 0;
 		}
