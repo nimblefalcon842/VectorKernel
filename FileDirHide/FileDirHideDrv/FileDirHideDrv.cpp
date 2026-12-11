@@ -1108,7 +1108,7 @@ static NTSTATUS RegistryNotifyInner(ULONG_PTR Type, PVOID Argument2)
 
 			if (k >= g_RegEntries[lastHidden].TailCount)
 			{
-				postInfo->ReturnValue = STATUS_NO_MORE_ENTRIES;
+				postInfo->ReturnStatus = STATUS_NO_MORE_ENTRIES;
 			}
 			else
 			{
@@ -1123,7 +1123,7 @@ static NTSTATUS RegistryNotifyInner(ULONG_PTR Type, PVOID Argument2)
 					if (enumerateInfo->ResultLength != nullptr)
 						*enumerateInfo->ResultLength = required;
 
-					postInfo->ReturnValue = STATUS_SUCCESS;
+					postInfo->ReturnStatus = STATUS_SUCCESS;
 					g_EnumBump++;
 				}
 			}
