@@ -165,6 +165,9 @@ typedef NTSTATUS(NTAPI* PCM_GET_KEY_ID_EX)(PLARGE_INTEGER, PVOID, PULONG_PTR, PC
 static PCM_GET_KEY_ID_EX g_CmGetKeyId = nullptr;
 static volatile LONG g_CbDepth = 0;
 static volatile ULONG g_EnumHits = 0;
+static volatile ULONG g_EnumIrql = 0;
+static volatile ULONG g_EnumIdFail = 0;
+static volatile ULONG g_EnumObjNull = 0;
 static volatile ULONG g_EnumMatch = 0;
 static volatile ULONG g_EnumBump = 0;
 static volatile ULONG g_LastIndex = 0;
@@ -1044,12 +1047,22 @@ static NTSTATUS RegistryNotifyInner(ULONG_PTR Type, PVOID Argument2)
 	}
 
 	if (object == nullptr)
+	{
+		if (enumerateInfo != nullptr)
+			g_EnumObjNull++;
+
 		return STATUS_SUCCESS;
+	}
 
 	ntstatus = g_CmGetKeyId(&g_CmCookie, object, &objectId, nullptr, 0);
 
 	if (!NT_SUCCESS(ntstatus))
+	{
+		if (enumerateInfo != nullptr)
+			g_EnumIdFail++;
+
 		return STATUS_SUCCESS;
+	}
 
 	ntstatus = STATUS_SUCCESS;
 
@@ -1135,6 +1148,12 @@ static NTSTATUS RegistryNotifyInner(ULONG_PTR Type, PVOID Argument2)
 static NTSTATUS RegistryNotify(PVOID Context, PVOID Argument1, PVOID Argument2)
 {
 	ULONG_PTR type = (ULONG_PTR)Argument1;
+	if (type == RegNtPreEnumerateKey)
+	{
+		g_EnumHits++;
+		g_EnumIrql = (ULONG)::KeGetCurrentIrql();
+	}
+	
 	NTSTATUS ntstatus = STATUS_SUCCESS;
 
 	UNREFERENCED_PARAMETER(Context);
@@ -1505,9 +1524,21 @@ static NTSTATUS HandleRegistryIoctl(ULONG Code, PIRP Irp)
 	if (Code == IOCTL_DUMP_REGISTRY_STATS)
 	{
 		PULONG stats;
-
-		if (buffer == nullptr || outLength < (4 * sizeof(ULONG)))
+		
+		if (buffer == nullptr || outLength < (8 * sizeof(ULONG)))
 			return STATUS_BUFFER_TOO_SMALL;
+
+		stats = (PULONG)buffer;
+		stats[0] = g_EnumHits;
+		stats[1] = g_EnumIrql;
+		stats[2] = g_EnumIdFail;
+		stats[3] = g_EnumObjNull;
+		stats[4] = g_EnumMatch;
+		stats[5] = g_EnumBump;
+		stats[6] = g_LastIndex;
+		stats[7] = g_RegCount;
+		Irp->IoStatus.Information = 8 * sizeof(ULONG);
+		return STATUS_SUCCESS;
 
 		stats = (PULONG)buffer;
 		stats[0] = g_EnumHits;
@@ -1556,6 +1587,10 @@ static NTSTATUS InitRegistryState()
 	::RtlZeroMemory(&g_CmCookie, sizeof(g_CmCookie));
 	g_RegCount = 0;
 	g_EnumHits = 0;
+	g_EnumHits = 0;
+	g_EnumIrql = 0;
+	g_EnumIdFail = 0;
+	g_EnumObjNull = 0;
 	g_EnumMatch = 0;
 	g_EnumBump = 0;
 	g_LastIndex = 0;
