@@ -1145,10 +1145,15 @@ static NTSTATUS RegisterRegistryEntry(PWCHAR Path, ULONG PathBytesLength, PULONG
 	if (PathBytesLength > (FDH_REG_PATH_MAX - 4) * sizeof(WCHAR))
 		return STATUS_NAME_TOO_LONG;
 
+	::RtlZeroMemory(full, sizeof(full));
+
 	ntstatus = NormalizeRegPath(Path, PathBytesLength, full, FDH_REG_PATH_MAX - 1, &used);
 
 	if (!NT_SUCCESS(ntstatus))
 		return ntstatus;
+
+	full[used / sizeof(WCHAR)] = L'\0';
+	DbgLog(L"r0_used", used);
 
 	if (used < 2)
 		return STATUS_INVALID_PARAMETER;
@@ -1176,12 +1181,14 @@ static NTSTATUS RegisterRegistryEntry(PWCHAR Path, ULONG PathBytesLength, PULONG
 
 	InitializeObjectAttributes(&attributes, &parentKey, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, nullptr, nullptr);
 	ntstatus = ::ZwOpenKey(&hParent, KEY_ENUMERATE_SUB_KEYS, &attributes);
+	DbgLog(L"r1_open", ntstatus);
 
 	if (!NT_SUCCESS(ntstatus))
 		return ntstatus;
 
 	InitializeObjectAttributes(&attributes, &fullPath, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, nullptr, nullptr);
 	ntstatus = ::ZwOpenKey(&hKey, KEY_READ, &attributes);
+	DbgLog(L"r2_key", ntstatus);
 
 	if (!NT_SUCCESS(ntstatus))
 	{
@@ -1190,6 +1197,7 @@ static NTSTATUS RegisterRegistryEntry(PWCHAR Path, ULONG PathBytesLength, PULONG
 	}
 
 	ntstatus = ::ObReferenceObjectByHandle(hParent, 0, nullptr, KernelMode, &parentObject, nullptr);
+	DbgLog(L"r3_ref", ntstatus);
 
 	if (!NT_SUCCESS(ntstatus))
 	{
@@ -1225,6 +1233,9 @@ static NTSTATUS RegisterRegistryEntry(PWCHAR Path, ULONG PathBytesLength, PULONG
 
 		ntstatus = ::ZwEnumerateKey(hParent, n, KeyBasicInformation, basic, capacity, &resultLength);
 
+		if (n == 0)
+			DbgLog(L"r4_enum", ntstatus);
+
 		if (ntstatus == STATUS_BUFFER_OVERFLOW || ntstatus == STATUS_BUFFER_TOO_SMALL)
 		{
 			if (resultLength <= capacity)
@@ -1250,6 +1261,12 @@ static NTSTATUS RegisterRegistryEntry(PWCHAR Path, ULONG PathBytesLength, PULONG
 		if (!NT_SUCCESS(ntstatus))
 			break;
 
+		if (n == 0)
+		{
+			DbgLog(L"r5_len", basic->NameLength);
+			DbgLog(L"r6_req", name.Length);
+		}
+
 		if (basic->NameLength == name.Length &&
 			::_wcsnicmp(basic->Name, name.Buffer, name.Length / sizeof(WCHAR)) == 0)
 		{
@@ -1258,6 +1275,8 @@ static NTSTATUS RegisterRegistryEntry(PWCHAR Path, ULONG PathBytesLength, PULONG
 			break;
 		}
 	}
+
+	DbgLog(L"r7_n", n);
 
 	ExFreePoolWithTag(basic, DRIVER_TAG);
 	::ZwClose(hKey);
