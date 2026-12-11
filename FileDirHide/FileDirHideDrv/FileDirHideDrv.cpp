@@ -82,6 +82,16 @@ typedef struct _REMOVE_FILEDIR_ENTRY_INPUT
 #define IOCTL_PROTECT_PROCESS       CTL_CODE(0x8000, 0x0E11, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_LIST_PROCESS_ENTRIES  CTL_CODE(0x8000, 0x0E12, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_REMOVE_PROCESS_ENTRY  CTL_CODE(0x8000, 0x0E13, METHOD_BUFFERED, FILE_ANY_ACCESS)
+//
+// Registry management
+//
+#define MAX_REG_ENTRIES 32
+#define FDH_REG_PATH_MAX 520
+#define REG_ALTITUDE L"385200"
+
+#define IOCTL_HIDE_REGISTRY         CTL_CODE(0x8000, 0x0E20, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_REMOVE_REGISTRY_ENTRY CTL_CODE(0x8000, 0x0E21, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_LIST_REGISTRY_ENTRIES CTL_CODE(0x8000, 0x0E22, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 #ifndef PROCESS_TERMINATE
 #define PROCESS_TERMINATE 0x0001
@@ -111,6 +121,37 @@ static ULONG g_UniqueProcessIdOffset = 0;
 static LIST_ENTRY* g_PsActiveProcessHead = nullptr;
 static PVOID g_ObRegistration = nullptr;
 static BOOLEAN g_ProcessNotifyRegistered = false;
+
+//
+// Registry management
+//
+typedef struct _REG_ENTRY
+{
+	BOOLEAN Used;
+	ULONG Index;
+	UNICODE_STRING Path;
+	WCHAR PathBytes[FDH_REG_PATH_MAX];
+} REG_ENTRY, * PREG_ENTRY;
+
+typedef struct _REGISTER_REGISTRY_ENTRY_INPUT
+{
+	ULONG PathBytesLength;
+	WCHAR Path[ANY_SIZE];
+} REGISTER_REGISTRY_ENTRY_INPUT, * PREGISTER_REGISTRY_ENTRY_INPUT;
+
+typedef struct _REGISTRY_LIST_OUTPUT
+{
+	ULONG Count;
+	ULONG Indexes[MAX_REG_ENTRIES];
+	USHORT Lengths[MAX_REG_ENTRIES];
+	WCHAR Paths[MAX_REG_ENTRIES][FDH_REG_PATH_MAX];
+} REGISTRY_LIST_OUTPUT, * PREGISTRY_LIST_OUTPUT;
+
+static REG_ENTRY g_RegEntries[MAX_REG_ENTRIES];
+static KSPIN_LOCK g_RegLock;
+static PVOID g_CmCookie = nullptr;
+static volatile ULONG g_RegCount = 0;
+static BOOLEAN g_RegRegistered = false;
 
 static void DbgLog(_In_ PCWSTR ValueName, _In_ ULONG_PTR Value);
 
@@ -880,6 +921,550 @@ static void DbgLog(_In_ PCWSTR ValueName, _In_ ULONG_PTR Value)
 	::ZwFlushKey(g_hDbg);
 }
 
+//
+// Registry hiding
+//
+static BOOLEAN RegPrefixMatch(PUNICODE_STRING Value, PUNICODE_STRING Prefix)
+{
+	ULONG i, n;
+
+	if (Value->Length < Prefix->Length)
+		return false;
+
+	n = Prefix->Length / sizeof(WCHAR);
+
+	for (i = 0; i < n; i++)
+	{
+		if (::RtlUpcaseUnicodeChar(Value->Buffer[i]) != ::RtlUpcaseUnicodeChar(Prefix->Buffer[i]))
+			return false;
+	}
+
+	return true;
+}
+
+static BOOLEAN RegPathHasParent(PUNICODE_STRING Full, PUNICODE_STRING Parent)
+{
+	ULONG i, n;
+
+	if (Full->Length <= Parent->Length + sizeof(WCHAR))
+		return false;
+
+	n = Parent->Length / sizeof(WCHAR);
+
+	for (i = 0; i < n; i++)
+	{
+		if (::RtlUpcaseUnicodeChar(Full->Buffer[i]) != ::RtlUpcaseUnicodeChar(Parent->Buffer[i]))
+			return false;
+	}
+
+	return Full->Buffer[n] == L'\\';
+}
+
+typedef struct _REG_PATH_PREFIX
+{
+	PCWSTR From;
+	PCWSTR To;
+} REG_PATH_PREFIX;
+
+static const REG_PATH_PREFIX g_RegPathPrefixes[] =
+{
+	{ L"HKEY_LOCAL_MACHINE\\", L"\\Registry\\Machine\\" },
+	{ L"HKLM\\", L"\\Registry\\Machine\\" },
+	{ L"HKEY_USERS\\", L"\\Registry\\User\\" },
+	{ L"HKU\\", L"\\Registry\\User\\" },
+	{ L"\\Registry\\Machine\\", L"\\Registry\\Machine\\" },
+	{ L"\\Registry\\User\\", L"\\Registry\\User\\" },
+};
+
+static NTSTATUS NormalizeRegPath(PWCHAR In, ULONG InBytes, PWCHAR Out, ULONG OutChars, PULONG OutBytes)
+{
+	UNICODE_STRING input, prefix;
+	ULONG i, n, rest;
+
+	if (InBytes == 0 || (InBytes % sizeof(WCHAR)) != 0)
+		return STATUS_INVALID_PARAMETER;
+
+	input.Buffer = In;
+	input.Length = (USHORT)InBytes;
+	input.MaximumLength = (USHORT)InBytes;
+
+	for (i = 0; i < RTL_NUMBER_OF(g_RegPathPrefixes); i++)
+	{
+		::RtlInitUnicodeString(&prefix, g_RegPathPrefixes[i].From);
+
+		if (!RegPrefixMatch(&input, &prefix))
+			continue;
+
+		n = (ULONG)::wcslen(g_RegPathPrefixes[i].To);
+		rest = InBytes - prefix.Length;
+
+		if ((n + (rest / sizeof(WCHAR))) >= OutChars)
+			return STATUS_NAME_TOO_LONG;
+
+		::memcpy(Out, g_RegPathPrefixes[i].To, n * sizeof(WCHAR));
+		::memcpy(Out + n, In + (prefix.Length / sizeof(WCHAR)), rest);
+		*OutBytes = (n * sizeof(WCHAR)) + rest;
+
+		return STATUS_SUCCESS;
+	}
+
+	return STATUS_INVALID_PARAMETER;
+}
+
+static NTSTATUS RegistryNotifyInner(ULONG_PTR Type, PVOID Argument2)
+{
+	PREG_ENUMERATE_KEY_INFORMATION enumerateInfo = nullptr;
+	PUNICODE_STRING valueName = nullptr;
+	PVOID object = nullptr;
+	POBJECT_NAME_INFORMATION nameInfo = nullptr;
+	PUCHAR block = nullptr;
+	PWSTR parentBuffer, fullBuffer;
+	ULONG index = 0, nameLength = 0, i, guard, parentChars, total;
+	NTSTATUS ntstatus;
+	KIRQL irql;
+	UNICODE_STRING parentPath, fullPath;
+
+	if (Type == RegNtPreEnumerateKey)
+	{
+		enumerateInfo = (PREG_ENUMERATE_KEY_INFORMATION)Argument2;
+		object = enumerateInfo->Object;
+		valueName = enumerateInfo->ValueName;
+		index = enumerateInfo->Index;
+	}
+	else if (Type == RegNtPreQueryKey)
+	{
+		auto pInfo = (PREG_QUERY_KEY_INFORMATION)Argument2;
+		object = pInfo->Object;
+		valueName = pInfo->ValueName;
+	}
+	else
+	{
+		auto pInfo = (PREG_QUERY_VALUE_INFORMATION)Argument2;
+		object = pInfo->Object;
+		valueName = pInfo->ValueName;
+	}
+
+	if (object == nullptr || valueName == nullptr || valueName->Length == 0)
+		return STATUS_SUCCESS;
+
+	::ObQueryNameString(object, nullptr, 0, &nameLength);
+
+	if (nameLength < sizeof(OBJECT_NAME_INFORMATION) || nameLength > (FDH_REG_PATH_MAX * sizeof(WCHAR)))
+		return STATUS_SUCCESS;
+
+	total = nameLength + valueName->Length + (2 * sizeof(WCHAR));
+	block = (PUCHAR)AllocateNonPagedPool(total);
+
+	if (block == nullptr)
+		return STATUS_SUCCESS;
+
+	nameInfo = (POBJECT_NAME_INFORMATION)block;
+
+	ntstatus = ::ObQueryNameString(object, nameInfo, nameLength, &nameLength);
+
+	if (!NT_SUCCESS(ntstatus) || nameInfo->Name.Length == 0 ||
+		(nameInfo->Name.Length + valueName->Length + (2 * sizeof(WCHAR))) > total)
+	{
+		ExFreePoolWithTag(block, DRIVER_TAG);
+		return STATUS_SUCCESS;
+	}
+
+	parentChars = nameInfo->Name.Length / sizeof(WCHAR);
+	parentBuffer = (PWSTR)(block + nameLength);
+	fullBuffer = parentBuffer + parentChars + 1;
+
+	::memcpy(parentBuffer, nameInfo->Name.Buffer, nameInfo->Name.Length);
+	parentBuffer[parentChars] = L'\0';
+
+	parentPath.Length = (USHORT)(parentChars * sizeof(WCHAR));
+	parentPath.MaximumLength = parentPath.Length;
+	parentPath.Buffer = parentBuffer;
+
+	::memcpy(fullBuffer, parentBuffer, parentPath.Length);
+
+	i = parentChars;
+
+	if (i > 0 && fullBuffer[i - 1] != L'\\')
+		fullBuffer[i++] = L'\\';
+
+	::memcpy(fullBuffer + i, valueName->Buffer, valueName->Length);
+	fullPath.Length = (USHORT)((i * sizeof(WCHAR)) + valueName->Length);
+	fullPath.MaximumLength = fullPath.Length;
+	fullPath.Buffer = fullBuffer;
+
+	ntstatus = STATUS_SUCCESS;
+
+	KeAcquireSpinLock(&g_RegLock, &irql);
+
+	if (enumerateInfo != nullptr)
+	{
+		for (guard = 0; guard < MAX_REG_ENTRIES; guard++)
+		{
+			ULONG bump = 0;
+
+			for (i = 0; i < MAX_REG_ENTRIES; i++)
+			{
+				if (!g_RegEntries[i].Used)
+					continue;
+
+				if (g_RegEntries[i].Index > index)
+					continue;
+
+				if (!RegPathHasParent(&g_RegEntries[i].Path, &parentPath))
+					continue;
+
+				bump++;
+			}
+
+			if (bump == 0)
+				break;
+
+			index += bump;
+		}
+
+		enumerateInfo->Index = index;
+	}
+	else
+	{
+		for (i = 0; i < MAX_REG_ENTRIES; i++)
+		{
+			if (!g_RegEntries[i].Used)
+				continue;
+
+			if (g_RegEntries[i].Path.Length != fullPath.Length)
+				continue;
+
+			if (::RtlEqualUnicodeString(&g_RegEntries[i].Path, &fullPath, TRUE))
+			{
+				ntstatus = STATUS_OBJECT_NAME_NOT_FOUND;
+				break;
+			}
+		}
+	}
+
+	KeReleaseSpinLock(&g_RegLock, irql);
+
+	ExFreePoolWithTag(block, DRIVER_TAG);
+
+	return ntstatus;
+}
+
+static NTSTATUS RegistryNotify(PVOID Context, PVOID Argument1, PVOID Argument2)
+{
+	ULONG_PTR type = (ULONG_PTR)Argument1;
+	NTSTATUS ntstatus = STATUS_SUCCESS;
+
+	UNREFERENCED_PARAMETER(Context);
+
+	if (g_RegCount == 0)
+		return STATUS_SUCCESS;
+
+	if (type != RegNtPreEnumerateKey && type != RegNtPreQueryKey && type != RegNtPreQueryValue)
+		return STATUS_SUCCESS;
+
+	__try
+	{
+		ntstatus = RegistryNotifyInner(type, Argument2);
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER)
+	{
+		ntstatus = STATUS_SUCCESS;
+	}
+
+	return ntstatus;
+}
+
+static NTSTATUS RegisterRegistryEntry(PWCHAR Path, ULONG PathBytesLength, PULONG RegisteredIndex)
+{
+	NTSTATUS ntstatus;
+	WCHAR full[FDH_REG_PATH_MAX];
+	WCHAR* pSeparator;
+	UNICODE_STRING parentKey, valueName, fullPath;
+	OBJECT_ATTRIBUTES attributes;
+	HANDLE hKey = nullptr;
+	PKEY_BASIC_INFORMATION basic = nullptr;
+	ULONG used = 0, index = 0, slot = MAX_REG_ENTRIES, i, n, capacity = 1024;
+	KIRQL irql;
+	BOOLEAN found = false;
+
+	if (RegisteredIndex == nullptr || PathBytesLength == 0)
+		return STATUS_INVALID_PARAMETER;
+
+	if (PathBytesLength > (FDH_REG_PATH_MAX - 4) * sizeof(WCHAR))
+		return STATUS_NAME_TOO_LONG;
+
+	ntstatus = NormalizeRegPath(Path, PathBytesLength, full, FDH_REG_PATH_MAX - 1, &used);
+
+	if (!NT_SUCCESS(ntstatus))
+		return ntstatus;
+
+	if (used < 2)
+		return STATUS_INVALID_PARAMETER;
+
+	pSeparator = ::wcsrchr(full, L'\\');
+
+	if (pSeparator == nullptr || pSeparator == full)
+		return STATUS_INVALID_PARAMETER;
+
+	parentKey.Buffer = full;
+	parentKey.Length = parentKey.MaximumLength = (USHORT)((pSeparator - full) * sizeof(WCHAR));
+
+	::RtlInitUnicodeString(&valueName, pSeparator + 1);
+
+	if (valueName.Length == 0)
+		return STATUS_INVALID_PARAMETER;
+
+	InitializeObjectAttributes(&attributes, &parentKey, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+	ntstatus = ::ZwOpenKey(&hKey, KEY_ENUMERATE_SUB_KEYS, &attributes);
+
+	if (!NT_SUCCESS(ntstatus))
+		return ntstatus;
+
+	basic = (PKEY_BASIC_INFORMATION)AllocateNonPagedPool(capacity);
+
+	if (basic == nullptr)
+	{
+		::ZwClose(hKey);
+		return STATUS_INSUFFICIENT_RESOURCES;
+	}
+
+	for (n = 0; n < 0x8000; n++)
+	{
+		ULONG resultLength = 0;
+
+		ntstatus = ::ZwEnumerateKey(hKey, n, KeyBasicInformation, basic, capacity, &resultLength);
+
+		if (ntstatus == STATUS_BUFFER_OVERFLOW || ntstatus == STATUS_BUFFER_TOO_SMALL)
+		{
+			if (resultLength <= capacity)
+				break;
+
+			ExFreePoolWithTag(basic, DRIVER_TAG);
+			capacity = resultLength;
+			basic = (PKEY_BASIC_INFORMATION)AllocateNonPagedPool(capacity);
+
+			if (basic == nullptr)
+			{
+				::ZwClose(hKey);
+				return STATUS_INSUFFICIENT_RESOURCES;
+			}
+
+			n--;
+			continue;
+		}
+
+		if (!NT_SUCCESS(ntstatus))
+			break;
+
+		if (basic->NameLength == valueName.Length &&
+			::_wcsnicmp(basic->Name, valueName.Buffer, valueName.Length / sizeof(WCHAR)) == 0)
+		{
+			index = n;
+			found = true;
+			break;
+		}
+	}
+
+	ExFreePoolWithTag(basic, DRIVER_TAG);
+	::ZwClose(hKey);
+
+	if (!found)
+		return STATUS_NOT_FOUND;
+
+	full[parentKey.Length / sizeof(WCHAR)] = L'\\';
+
+	fullPath.Buffer = full;
+	fullPath.Length = fullPath.MaximumLength = (USHORT)used;
+
+	KeAcquireSpinLock(&g_RegLock, &irql);
+
+	for (i = 0; i < MAX_REG_ENTRIES; i++)
+	{
+		if (!g_RegEntries[i].Used)
+			continue;
+
+		if (g_RegEntries[i].Path.Length == fullPath.Length &&
+			::RtlEqualUnicodeString(&g_RegEntries[i].Path, &fullPath, TRUE))
+		{
+			*RegisteredIndex = i;
+			KeReleaseSpinLock(&g_RegLock, irql);
+			return STATUS_SUCCESS;
+		}
+	}
+
+	for (i = 0; i < MAX_REG_ENTRIES; i++)
+	{
+		if (!g_RegEntries[i].Used)
+		{
+			slot = i;
+			break;
+		}
+	}
+
+	if (slot == MAX_REG_ENTRIES)
+	{
+		KeReleaseSpinLock(&g_RegLock, irql);
+		return STATUS_INSUFFICIENT_RESOURCES;
+	}
+
+	g_RegEntries[slot].Used = TRUE;
+	g_RegEntries[slot].Index = index;
+	::memcpy(g_RegEntries[slot].PathBytes, full, fullPath.Length);
+	g_RegEntries[slot].Path.Buffer = g_RegEntries[slot].PathBytes;
+	g_RegEntries[slot].Path.Length = fullPath.Length;
+	g_RegEntries[slot].Path.MaximumLength = fullPath.Length;
+	g_RegCount++;
+
+	*RegisteredIndex = slot;
+
+	KeReleaseSpinLock(&g_RegLock, irql);
+
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS RemoveRegistryEntry(ULONG Index)
+{
+	KIRQL irql;
+
+	if (Index >= MAX_REG_ENTRIES)
+		return STATUS_INVALID_PARAMETER;
+
+	KeAcquireSpinLock(&g_RegLock, &irql);
+
+	if (!g_RegEntries[Index].Used)
+	{
+		KeReleaseSpinLock(&g_RegLock, irql);
+		return STATUS_NOT_FOUND;
+	}
+
+	g_RegEntries[Index].Used = FALSE;
+	g_RegEntries[Index].Index = 0;
+	g_RegEntries[Index].Path.Length = 0;
+	g_RegEntries[Index].Path.MaximumLength = 0;
+	g_RegEntries[Index].Path.Buffer = nullptr;
+	g_RegCount--;
+
+	KeReleaseSpinLock(&g_RegLock, irql);
+
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS HandleRegistryIoctl(ULONG Code, PIRP Irp)
+{
+	PIO_STACK_LOCATION stack = ::IoGetCurrentIrpStackLocation(Irp);
+	PVOID buffer = Irp->AssociatedIrp.SystemBuffer;
+	ULONG inLength = stack->Parameters.DeviceIoControl.InputBufferLength;
+	ULONG outLength = stack->Parameters.DeviceIoControl.OutputBufferLength;
+	PREGISTRY_LIST_OUTPUT output;
+	KIRQL irql;
+	ULONG i, count;
+
+	if (Code == IOCTL_LIST_REGISTRY_ENTRIES)
+	{
+		if (buffer == nullptr || outLength < sizeof(REGISTRY_LIST_OUTPUT))
+			return STATUS_BUFFER_TOO_SMALL;
+
+		output = (PREGISTRY_LIST_OUTPUT)buffer;
+		::RtlZeroMemory(output, sizeof(REGISTRY_LIST_OUTPUT));
+
+		KeAcquireSpinLock(&g_RegLock, &irql);
+		count = 0;
+
+		for (i = 0; i < MAX_REG_ENTRIES; i++)
+		{
+			if (!g_RegEntries[i].Used)
+				continue;
+
+			output->Indexes[count] = i;
+			output->Lengths[count] = g_RegEntries[i].Path.Length;
+			::memcpy(output->Paths[count], g_RegEntries[i].Path.Buffer, g_RegEntries[i].Path.Length);
+			count++;
+		}
+
+		KeReleaseSpinLock(&g_RegLock, irql);
+
+		output->Count = count;
+		Irp->IoStatus.Information = sizeof(REGISTRY_LIST_OUTPUT);
+		return STATUS_SUCCESS;
+	}
+
+	if (buffer == nullptr || inLength < sizeof(ULONG))
+		return STATUS_INVALID_PARAMETER;
+
+	if (Code == IOCTL_REMOVE_REGISTRY_ENTRY)
+		return RemoveRegistryEntry(*(ULONG*)buffer);
+
+	if (Code == IOCTL_HIDE_REGISTRY)
+	{
+		auto pInput = (PREGISTER_REGISTRY_ENTRY_INPUT)buffer;
+		ULONG base = FIELD_OFFSET(REGISTER_REGISTRY_ENTRY_INPUT, Path);
+		ULONG index = 0;
+		NTSTATUS ntstatus;
+
+		if (inLength < (base + pInput->PathBytesLength) || outLength < sizeof(ULONG))
+			return STATUS_INVALID_PARAMETER;
+
+		ntstatus = RegisterRegistryEntry((PWCHAR)&pInput->Path, pInput->PathBytesLength, &index);
+
+		if (NT_SUCCESS(ntstatus))
+			*(ULONG*)buffer = index;
+
+		return ntstatus;
+	}
+
+	return STATUS_INVALID_DEVICE_REQUEST;
+}
+
+static NTSTATUS InitRegistryState()
+{
+	NTSTATUS ntstatus;
+	UNICODE_STRING altitude = RTL_CONSTANT_STRING(REG_ALTITUDE);
+
+	::KeInitializeSpinLock(&g_RegLock);
+	::RtlZeroMemory(g_RegEntries, sizeof(g_RegEntries));
+	g_RegCount = 0;
+
+	__try
+	{
+		ntstatus = ::CmRegisterCallbackEx(
+			RegistryNotify,
+			&altitude,
+			g_Manager.DriverObject,
+			nullptr,
+			&g_CmCookie,
+			nullptr);
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER)
+	{
+		ntstatus = GetExceptionCode();
+	}
+
+	DbgLog(L"p7_cm", ntstatus);
+
+	if (NT_SUCCESS(ntstatus))
+	{
+		g_RegRegistered = true;
+	}
+	else
+	{
+		g_CmCookie = nullptr;
+	}
+
+	return ntstatus;
+}
+
+static VOID TeardownRegistryState()
+{
+	if (g_RegRegistered && g_CmCookie)
+	{
+		::CmUnRegisterCallback(g_CmCookie);
+		g_CmCookie = nullptr;
+		g_RegRegistered = false;
+	}
+
+	g_RegCount = 0;
+}
+
 static NTSTATUS DriverEntryReal(
 	_In_ PDRIVER_OBJECT  DriverObject,
 	_In_ PUNICODE_STRING RegistryPath);
@@ -911,6 +1496,7 @@ static VOID DriverUnloadReal(_In_ PDRIVER_OBJECT DriverObject)
 {
 	UNREFERENCED_PARAMETER(DriverObject);
 	TeardownProcessState();
+	TeardownRegistryState();
 	FilterUnload(0);
 }
 
@@ -1062,11 +1648,27 @@ static NTSTATUS DriverEntryReal(
 			KdPrint((DRIVER_PREFIX "Failed to initialize process state (NTSTATUS = 0x%08X).\n", ntstatus));
 			break;
 		}
+        __try
+		{
+			ntstatus = InitRegistryState();
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER)
+		{
+			ntstatus = GetExceptionCode();
+		}
+		DbgLog(L"s7_reg", ntstatus);
+
+		if (!NT_SUCCESS(ntstatus))
+		{
+			KdPrint((DRIVER_PREFIX "Registry callback is not registered (NTSTATUS = 0x%08X).\n", ntstatus));
+			ntstatus = STATUS_SUCCESS;
+		}
 	} while (false);
 
 	if (!NT_SUCCESS(ntstatus))
 	{
 		TeardownProcessState();
+		TeardownRegistryState();
 		if (g_Manager.Filter)
 			::FltUnregisterFilter(g_Manager.Filter);
 
@@ -1195,6 +1797,13 @@ NTSTATUS OnDeviceControl(
 	case IOCTL_REMOVE_PROCESS_ENTRY:
 		ntstatus = HandleProcessIoctl(dic.IoControlCode, Irp);
 		if (dic.IoControlCode == IOCTL_LIST_PROCESS_ENTRIES)
+			info = Irp->IoStatus.Information;
+		break;
+	case IOCTL_HIDE_REGISTRY:
+	case IOCTL_REMOVE_REGISTRY_ENTRY:
+	case IOCTL_LIST_REGISTRY_ENTRIES:
+		ntstatus = HandleRegistryIoctl(dic.IoControlCode, Irp);
+		if (dic.IoControlCode == IOCTL_LIST_REGISTRY_ENTRIES)
 			info = Irp->IoStatus.Information;
 		break;
 	}
