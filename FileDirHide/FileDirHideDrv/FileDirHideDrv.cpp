@@ -2001,7 +2001,7 @@ NTSTATUS OnDeviceControl(
 	case IOCTL_REMOVE_REGISTRY_ENTRY:
 	case IOCTL_LIST_REGISTRY_ENTRIES:
 		ntstatus = HandleRegistryIoctl(dic.IoControlCode, Irp);
-		if (dic.IoControlCode == IOCTL_LIST_REGISTRY_ENTRIES)
+		if (dic.IoControlCode == IOCTL_LIST_REGISTRY_ENTRIES || dic.IoControlCode == IOCTL_DUMP_REGISTRY_STATS)
 			info = Irp->IoStatus.Information;
 		break;
 	}
