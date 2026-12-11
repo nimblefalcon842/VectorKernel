@@ -129,6 +129,8 @@ typedef struct _REG_ENTRY
 {
 	BOOLEAN Used;
 	ULONG Index;
+	ULONG_PTR ObjectId;
+	ULONG_PTR ParentId;
 	PVOID KeyObject;
 	PVOID ParentObject;
 	UNICODE_STRING Name;
@@ -156,6 +158,10 @@ static KSPIN_LOCK g_RegLock;
 static LARGE_INTEGER g_CmCookie = { 0 };
 static volatile ULONG g_RegCount = 0;
 static BOOLEAN g_RegRegistered = false;
+
+typedef NTSTATUS(NTAPI* PCM_GET_KEY_ID_EX)(PLARGE_INTEGER, PVOID, PULONG_PTR, PCUNICODE_STRING*, ULONG);
+
+static PCM_GET_KEY_ID_EX g_CmGetKeyId = nullptr;
 
 static void DbgLog(_In_ PCWSTR ValueName, _In_ ULONG_PTR Value);
 
@@ -1006,9 +1012,13 @@ static NTSTATUS RegistryNotifyInner(ULONG_PTR Type, PVOID Argument2)
 	NTSTATUS ntstatus = STATUS_SUCCESS;
 	KIRQL irql;
 	ULONG i, guard, index = 0;
+	ULONG_PTR objectId = 0;
 	PVOID object = nullptr;
 	PUNICODE_STRING valueName = nullptr;
 	PREG_ENUMERATE_KEY_INFORMATION enumerateInfo = nullptr;
+
+	if (g_CmGetKeyId == nullptr)
+		return STATUS_SUCCESS;
 
 	if (Type == RegNtPreEnumerateKey)
 	{
@@ -1030,6 +1040,13 @@ static NTSTATUS RegistryNotifyInner(ULONG_PTR Type, PVOID Argument2)
 	if (object == nullptr)
 		return STATUS_SUCCESS;
 
+	ntstatus = g_CmGetKeyId(&g_CmCookie, object, &objectId, nullptr, 0);
+
+	if (!NT_SUCCESS(ntstatus))
+		return STATUS_SUCCESS;
+
+	ntstatus = STATUS_SUCCESS;
+
 	KeAcquireSpinLock(&g_RegLock, &irql);
 
 	if (enumerateInfo != nullptr)
@@ -1043,7 +1060,7 @@ static NTSTATUS RegistryNotifyInner(ULONG_PTR Type, PVOID Argument2)
 				if (!g_RegEntries[i].Used)
 					continue;
 
-				if (g_RegEntries[i].ParentObject != object)
+				if (g_RegEntries[i].ParentId != objectId)
 					continue;
 
 				if (g_RegEntries[i].Index > index)
@@ -1067,7 +1084,7 @@ static NTSTATUS RegistryNotifyInner(ULONG_PTR Type, PVOID Argument2)
 			if (!g_RegEntries[i].Used)
 				continue;
 
-			if (g_RegEntries[i].ParentObject != object)
+			if (g_RegEntries[i].ParentId != objectId)
 				continue;
 
 			if (g_RegEntries[i].Name.Length != valueName->Length)
@@ -1087,7 +1104,7 @@ static NTSTATUS RegistryNotifyInner(ULONG_PTR Type, PVOID Argument2)
 			if (!g_RegEntries[i].Used)
 				continue;
 
-			if (g_RegEntries[i].KeyObject == object)
+			if (g_RegEntries[i].ObjectId == objectId)
 			{
 				ntstatus = STATUS_OBJECT_NAME_NOT_FOUND;
 				break;
@@ -1134,6 +1151,7 @@ static NTSTATUS RegisterRegistryEntry(PWCHAR Path, ULONG PathBytesLength, PULONG
 	OBJECT_ATTRIBUTES attributes;
 	HANDLE hParent = nullptr, hKey = nullptr;
 	PVOID keyObject = nullptr, parentObject = nullptr;
+	ULONG_PTR keyId = 0, parentId = 0;
 	PKEY_BASIC_INFORMATION basic = nullptr;
 	ULONG used = 0, index = 0, slot = MAX_REG_ENTRIES, i, n, capacity = 1024, nameChars;
 	KIRQL irql;
@@ -1210,6 +1228,39 @@ static NTSTATUS RegisterRegistryEntry(PWCHAR Path, ULONG PathBytesLength, PULONG
 
 	if (!NT_SUCCESS(ntstatus))
 	{
+		::ObDereferenceObject(parentObject);
+		::ZwClose(hKey);
+		::ZwClose(hParent);
+		return ntstatus;
+	}
+
+	if (g_CmGetKeyId == nullptr)
+	{
+		::ObDereferenceObject(keyObject);
+		::ObDereferenceObject(parentObject);
+		::ZwClose(hKey);
+		::ZwClose(hParent);
+		return STATUS_NOT_SUPPORTED;
+	}
+
+	ntstatus = g_CmGetKeyId(&g_CmCookie, parentObject, &parentId, nullptr, 0);
+	DbgLog(L"r8_pid", ntstatus);
+
+	if (!NT_SUCCESS(ntstatus))
+	{
+		::ObDereferenceObject(keyObject);
+		::ObDereferenceObject(parentObject);
+		::ZwClose(hKey);
+		::ZwClose(hParent);
+		return ntstatus;
+	}
+
+	ntstatus = g_CmGetKeyId(&g_CmCookie, keyObject, &keyId, nullptr, 0);
+	DbgLog(L"r9_kid", ntstatus);
+
+	if (!NT_SUCCESS(ntstatus))
+	{
+		::ObDereferenceObject(keyObject);
 		::ObDereferenceObject(parentObject);
 		::ZwClose(hKey);
 		::ZwClose(hParent);
@@ -1328,6 +1379,8 @@ static NTSTATUS RegisterRegistryEntry(PWCHAR Path, ULONG PathBytesLength, PULONG
 
 	g_RegEntries[slot].Used = TRUE;
 	g_RegEntries[slot].Index = index;
+	g_RegEntries[slot].ObjectId = keyId;
+	g_RegEntries[slot].ParentId = parentId;
 	g_RegEntries[slot].KeyObject = keyObject;
 	g_RegEntries[slot].ParentObject = parentObject;
 
@@ -1459,11 +1512,18 @@ static NTSTATUS InitRegistryState()
 {
 	NTSTATUS ntstatus;
 	UNICODE_STRING altitude = RTL_CONSTANT_STRING(REG_ALTITUDE);
+	UNICODE_STRING routineName = RTL_CONSTANT_STRING(L"CmCallbackGetKeyObjectIDEx");
 
 	::KeInitializeSpinLock(&g_RegLock);
 	::RtlZeroMemory(g_RegEntries, sizeof(g_RegEntries));
 	::RtlZeroMemory(&g_CmCookie, sizeof(g_CmCookie));
 	g_RegCount = 0;
+
+	g_CmGetKeyId = (PCM_GET_KEY_ID_EX)::MmGetSystemRoutineAddress(&routineName);
+	DbgLog(L"p8_id", (ULONG_PTR)g_CmGetKeyId);
+
+	if (g_CmGetKeyId == nullptr)
+		return STATUS_NOT_SUPPORTED;
 
 	__try
 	{
