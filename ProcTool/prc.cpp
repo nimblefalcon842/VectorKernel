@@ -14,6 +14,7 @@
 #define IOCTL_HIDE_REGISTRY         CTL_CODE(0x8000, 0x0E20, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_REMOVE_REGISTRY_ENTRY CTL_CODE(0x8000, 0x0E21, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_LIST_REGISTRY_ENTRIES CTL_CODE(0x8000, 0x0E22, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_DUMP_REGISTRY_STATS   CTL_CODE(0x8000, 0x0E23, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 struct ENTRY_OUTPUT
 {
@@ -91,6 +92,7 @@ int wmain(int argc, wchar_t** argv)
 	else if (_wcsicmp(argv[1], L"-kp") == 0 && argc > 2) { regMode = 1; path = argv[2]; }
 	else if (_wcsicmp(argv[1], L"-kx") == 0 && argc > 2) { regMode = 2; value = wcstoul(argv[2], nullptr, 10); }
 	else if (_wcsicmp(argv[1], L"-kl") == 0) { regMode = 3; }
+	else if (_wcsicmp(argv[1], L"-kd") == 0) { regMode = 4; }
 	else if (_wcsicmp(argv[1], L"-n") == 0 && argc > 2)
 	{
 		value = FindByName(argv[2]);
@@ -207,6 +209,22 @@ int wmain(int argc, wchar_t** argv)
 			}
 
 			wprintf(L"[+] Removed %lu\n", value);
+			CloseHandle(device);
+			return 0;
+		}
+
+		if (regMode == 4)
+		{
+			ULONG stats[4]{};
+
+			if (!DeviceIoControl(device, IOCTL_DUMP_REGISTRY_STATS, nullptr, 0, stats, sizeof(stats), &returned, nullptr))
+			{
+				wprintf(L"[!] IOCTL failed (%lu)\n", GetLastError());
+				CloseHandle(device);
+				return 4;
+			}
+
+			wprintf(L"enum=%lu match=%lu bump=%lu last=%lu\n", stats[0], stats[1], stats[2], stats[3]);
 			CloseHandle(device);
 			return 0;
 		}
