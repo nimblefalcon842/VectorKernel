@@ -1351,10 +1351,11 @@ static NTSTATUS RegisterRegistryEntry(PWCHAR Path, ULONG PathBytesLength, PULONG
 
 	delay.QuadPart = -500000;
 
-	for (attempt = 0; attempt < 3 && !found; attempt++)
+	for (attempt = 0; attempt < 6 && !found; attempt++)
 	{
 		if (attempt > 0)
 			::KeDelayExecutionThread(KernelMode, FALSE, &delay);
+		    DbgLog(L"r11_att", attempt);
 
 		for (n = 0; n < 0x8000; n++)
 		{
@@ -1413,6 +1414,7 @@ static NTSTATUS RegisterRegistryEntry(PWCHAR Path, ULONG PathBytesLength, PULONG
 	}
 
 	DbgLog(L"r7_n", n);
+	DbgLog(L"r10_end", ntstatus);
 
 	if (found)
 	{
