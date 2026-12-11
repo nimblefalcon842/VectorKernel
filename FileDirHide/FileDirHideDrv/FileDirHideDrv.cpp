@@ -1507,17 +1507,6 @@ static VOID TeardownRegistryState()
 	KeReleaseSpinLock(&g_RegLock, irql);
 }
 
-static VOID TeardownRegistryState()
-{
-	if (g_RegRegistered && g_CmCookie.QuadPart != 0)
-	{
-		::CmUnRegisterCallback(g_CmCookie);
-		g_CmCookie.QuadPart = 0;
-		g_RegRegistered = false;
-	}
-	g_RegCount = 0;
-}
-
 static NTSTATUS DriverEntryReal(
 	_In_ PDRIVER_OBJECT  DriverObject,
 	_In_ PUNICODE_STRING RegistryPath);
