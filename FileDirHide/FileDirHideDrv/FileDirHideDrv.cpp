@@ -1220,12 +1220,13 @@ static NTSTATUS RegisterRegistryEntry(PWCHAR Path, ULONG PathBytesLength, PULONG
 	PVOID keyObject = nullptr, parentObject = nullptr;
 	ULONG_PTR keyId = 0, parentId = 0;
 	PKEY_BASIC_INFORMATION basic = nullptr;
-	ULONG used = 0, index = 0, slot = MAX_REG_ENTRIES, i, n, capacity = 1024, nameChars;
+	ULONG used = 0, index = 0, slot = MAX_REG_ENTRIES, i, n, attempt, capacity = 1024, nameChars;
 	KIRQL irql;
 	BOOLEAN found = false;
 	WCHAR tail[32][64];
 	USHORT tailLen[32];
 	ULONG tailCount = 0;
+	LARGE_INTEGER delay;
 
 	if (RegisteredIndex == nullptr || PathBytesLength == 0)
 		return STATUS_INVALID_PARAMETER;
@@ -1348,53 +1349,67 @@ static NTSTATUS RegisterRegistryEntry(PWCHAR Path, ULONG PathBytesLength, PULONG
 		return STATUS_INSUFFICIENT_RESOURCES;
 	}
 
-	for (n = 0; n < 0x8000; n++)
+	delay.QuadPart = -500000;
+
+	for (attempt = 0; attempt < 3 && !found; attempt++)
 	{
-		ULONG resultLength = 0;
+		if (attempt > 0)
+			::KeDelayExecutionThread(KernelMode, FALSE, &delay);
 
-		ntstatus = ::ZwEnumerateKey(hParent, n, KeyBasicInformation, basic, capacity, &resultLength);
-
-		if (n == 0)
-			DbgLog(L"r4_enum", ntstatus);
-
-		if (ntstatus == STATUS_BUFFER_OVERFLOW || ntstatus == STATUS_BUFFER_TOO_SMALL)
+		for (n = 0; n < 0x8000; n++)
 		{
-			if (resultLength <= capacity)
-				break;
+			ULONG resultLength = 0;
 
-			ExFreePoolWithTag(basic, DRIVER_TAG);
-			capacity = resultLength;
-			basic = (PKEY_BASIC_INFORMATION)AllocateNonPagedPool(capacity);
+			ntstatus = ::ZwEnumerateKey(hParent, n, KeyBasicInformation, basic, capacity, &resultLength);
 
-			if (basic == nullptr)
+			if (n == 0)
+				DbgLog(L"r4_enum", ntstatus);
+
+			if (ntstatus == STATUS_BUFFER_OVERFLOW || ntstatus == STATUS_BUFFER_TOO_SMALL)
 			{
-				::ObDereferenceObject(keyObject);
-				::ObDereferenceObject(parentObject);
-				::ZwClose(hKey);
-				::ZwClose(hParent);
-				return STATUS_INSUFFICIENT_RESOURCES;
+				if (resultLength <= capacity)
+					break;
+
+				ExFreePoolWithTag(basic, DRIVER_TAG);
+				capacity = resultLength;
+				basic = (PKEY_BASIC_INFORMATION)AllocateNonPagedPool(capacity);
+
+				if (basic == nullptr)
+				{
+					::ObDereferenceObject(keyObject);
+					::ObDereferenceObject(parentObject);
+					::ZwClose(hKey);
+					::ZwClose(hParent);
+					return STATUS_INSUFFICIENT_RESOURCES;
+				}
+
+				n--;
+				continue;
 			}
 
-			n--;
-			continue;
+			if (!NT_SUCCESS(ntstatus))
+				break;
+
+			if (n == 0)
+			{
+				DbgLog(L"r5_len", basic->NameLength);
+				DbgLog(L"r6_req", name.Length);
+			}
+
+			if (basic->NameLength == name.Length &&
+				::_wcsnicmp(basic->Name, name.Buffer, name.Length / sizeof(WCHAR)) == 0)
+			{
+				index = n;
+				found = true;
+				break;
+			}
 		}
 
-		if (!NT_SUCCESS(ntstatus))
+		if (found)
 			break;
 
-		if (n == 0)
-		{
-			DbgLog(L"r5_len", basic->NameLength);
-			DbgLog(L"r6_req", name.Length);
-		}
-
-		if (basic->NameLength == name.Length &&
-			::_wcsnicmp(basic->Name, name.Buffer, name.Length / sizeof(WCHAR)) == 0)
-		{
-			index = n;
-			found = true;
+		if (ntstatus == STATUS_NO_MORE_ENTRIES)
 			break;
-		}
 	}
 
 	DbgLog(L"r7_n", n);
