@@ -436,22 +436,22 @@ static BOOLEAN ResolveProcessOffsets()
 
 static VOID UnlinkProcessEntry(PPROCESS_ENTRY Entry)
 {
-	LIST_ENTRY* links = (LIST_ENTRY*)((PUCHAR)Entry->Process + g_ActiveProcessLinksOffset);
+	//LIST_ENTRY* links = (LIST_ENTRY*)((PUCHAR)Entry->Process + g_ActiveProcessLinksOffset);
 
-	links->Blink->Flink = links->Flink;
-	links->Flink->Blink = links->Blink;
+	//links->Blink->Flink = links->Flink;
+	//links->Flink->Blink = links->Blink;
 	Entry->Hidden = true;
 }
 
 static VOID RelinkProcessEntry(PPROCESS_ENTRY Entry)
 {
-	LIST_ENTRY* links = (LIST_ENTRY*)((PUCHAR)Entry->Process + g_ActiveProcessLinksOffset);
-	LIST_ENTRY* head = g_PsActiveProcessHead;
+	//LIST_ENTRY* links = (LIST_ENTRY*)((PUCHAR)Entry->Process + g_ActiveProcessLinksOffset);
+	//LIST_ENTRY* head = g_PsActiveProcessHead;
 
-	links->Flink = head->Flink;
-	links->Blink = head;
-	head->Flink->Blink = links;
-	head->Flink = links;
+	//links->Flink = head->Flink;
+	//links->Blink = head;
+	//head->Flink->Blink = links;
+	//head->Flink = links;
 	Entry->Hidden = false;
 }
 
