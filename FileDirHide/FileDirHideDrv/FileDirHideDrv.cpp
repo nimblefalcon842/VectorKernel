@@ -162,6 +162,7 @@ static BOOLEAN g_RegRegistered = false;
 typedef NTSTATUS(NTAPI* PCM_GET_KEY_ID_EX)(PLARGE_INTEGER, PVOID, PULONG_PTR, PCUNICODE_STRING*, ULONG);
 
 static PCM_GET_KEY_ID_EX g_CmGetKeyId = nullptr;
+static volatile LONG g_CbDepth = 0;
 
 static void DbgLog(_In_ PCWSTR ValueName, _In_ ULONG_PTR Value);
 
@@ -1051,6 +1052,10 @@ static NTSTATUS RegistryNotifyInner(ULONG_PTR Type, PVOID Argument2)
 
 	if (enumerateInfo != nullptr)
 	{
+		DbgLog(L"c0_idx", index);
+		DbgLog(L"c1_oid", objectId);
+		DbgLog(L"c2_pid", g_RegEntries[0].ParentId);
+		
 		for (guard = 0; guard < MAX_REG_ENTRIES; guard++)
 		{
 			ULONG bump = 0;
@@ -1074,6 +1079,7 @@ static NTSTATUS RegistryNotifyInner(ULONG_PTR Type, PVOID Argument2)
 
 			index += bump;
 		}
+		DbgLog(L"c3_new", index);
 
 		enumerateInfo->Index = index;
 	}
@@ -1084,7 +1090,7 @@ static NTSTATUS RegistryNotifyInner(ULONG_PTR Type, PVOID Argument2)
 			if (!g_RegEntries[i].Used)
 				continue;
 
-			if (g_RegEntries[i].ParentId != objectId)
+			if (g_RegEntries[i].ObjectId != objectId)
 				continue;
 
 			if (g_RegEntries[i].Name.Length != valueName->Length)
@@ -1130,6 +1136,11 @@ static NTSTATUS RegistryNotify(PVOID Context, PVOID Argument1, PVOID Argument2)
 	if (type != RegNtPreEnumerateKey && type != RegNtPreQueryKey && type != RegNtPreQueryValueKey)
 		return STATUS_SUCCESS;
 
+	if (g_CbDepth != 0)
+		return STATUS_SUCCESS;
+
+	g_CbDepth = 1;
+
 	__try
 	{
 		ntstatus = RegistryNotifyInner(type, Argument2);
@@ -1138,6 +1149,8 @@ static NTSTATUS RegistryNotify(PVOID Context, PVOID Argument1, PVOID Argument2)
 	{
 		ntstatus = STATUS_SUCCESS;
 	}
+
+	g_CbDepth = 0;
 
 	return ntstatus;
 }
